@@ -1,0 +1,112 @@
+apply plugin: 'com.android.application'
+
+/*
+ * ── 固定签名：这是「覆盖安装」能不能成功的关键，也就是数据会不会丢的关键 ──
+ *
+ * Android 允许覆盖安装（保住数据）的硬条件有三条：
+ *   1. applicationId 一致；
+ *   2. **签名一致**；
+ *   3. versionCode 不低于已装版本。
+ *
+ * 默认状态下第 2 条必然不满足：`npx cap run android` / Android Studio 直接 Run
+ * 装的是**本机 debug.keystore 签名**的 debug 包，而自己打的 release 包要么没签名、
+ * 要么用的是另一把钥匙。签名不同 → 系统拒绝升级 → 只能先卸载 →
+ * 卸载会把整个沙盒连 IndexedDB 一起删掉，本项目的记录就全没了（纯本地、无账号同步）。
+ *
+ * 解法：让 debug 与 release **共用同一把钥匙**。把 keystore.properties 放在
+ * 本文件同级目录（android/app/），两者就都走同一签名，从此可以互相覆盖升级。
+ * 步骤见 docs/ANDROID-SIGNING.md。
+ *
+ * ⚠️ keystore 与 keystore.properties **绝不能提交**（本仓库是公开的）：
+ *    泄露等于把「以你的名义发同名同签名包」的权限交出去。已在 .gitignore 中排除。
+ */
+def keystorePropsFile = file('keystore.properties')
+def keystoreProps = new Properties()
+def hasKeystore = keystorePropsFile.exists()
+if (hasKeystore) {
+    keystoreProps.load(new FileInputStream(keystorePropsFile))
+}
+
+android {
+    namespace = "com.yangzheyuan.dailyschedule"
+    compileSdk = rootProject.ext.compileSdkVersion
+    defaultConfig {
+        applicationId "com.yangzheyuan.dailyschedule"
+        minSdkVersion rootProject.ext.minSdkVersion
+        targetSdkVersion rootProject.ext.targetSdkVersion
+        // ⚠️ 每次发版必须递增 versionCode（versionName 只是给人看的字符串）。
+        //    低于已装版本会直接装不上：INSTALL_FAILED_VERSION_DOWNGRADE。
+        // 2026-10-16：2 → 3，换用专用 release keystore（android/dailyschedule.keystore）
+        // 签名变更视为新发布线，+1 避免任何降级判定问题。
+        // 2026-10-17：3 → 4，接入 CI 自动 Release 分发。
+        // 2026-10-17：4 → 5，发布「全屏看图缩放/旋转 + 上传后重新编辑」功能。
+        // 2026-10-27：5 → 6，发布「长期任务定住 + 取消时间轴自动投影 + 我的页 AI 对话」。
+        // 2026-10-27：6 → 7，发布「今日页同步来源条目不再显示删除线」。
+        // 2026-10-27：7 → 8，发布「AI 助手支持自定义端点 + 获取模型列表」。
+        // 2026-10-28：8 → 9，发布「AI 厂商预设 + AI 助手 UI 美化 / 全屏 + 回答结构化 prompt」。
+        // 2026-11-15：9 → 10，发布「任务/时间轴同步放宽（定住投影可同步）+ 预览卡全展示 + 全选按钮」。
+        versionCode 10
+        versionName "1.4.4"
+        testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+        aaptOptions {
+             // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
+             // Default: https://android.googlesource.com/platform/frameworks/base/+/282e181b58cf72b6ca770dc7ca5f91f135444502/tools/aapt/AaptAssets.cpp#61
+            ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
+        }
+    }
+    signingConfigs {
+        release {
+            if (hasKeystore) {
+                storeFile file(keystoreProps['storeFile'])
+                storePassword keystoreProps['storePassword']
+                keyAlias keystoreProps['keyAlias']
+                keyPassword keystoreProps['keyPassword']
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            // 没配 keystore 时退回 debug 签名，本地构建不至于直接失败
+            signingConfig hasKeystore ? signingConfigs.release : signingConfigs.debug
+            minifyEnabled false
+            proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
+        }
+        debug {
+            // 与 release 同一把钥匙：本地 debug 包与之后发的 release 包能互相覆盖升级。
+            // 这一行就是「不用卸载旧版」的全部秘密。
+            if (hasKeystore) {
+                signingConfig signingConfigs.release
+            }
+        }
+    }
+}
+
+repositories {
+    flatDir{
+        dirs '../capacitor-cordova-android-plugins/src/main/libs', 'libs'
+    }
+}
+
+dependencies {
+    implementation fileTree(include: ['*.jar'], dir: 'libs')
+    implementation "androidx.appcompat:appcompat:$androidxAppCompatVersion"
+    implementation "androidx.coordinatorlayout:coordinatorlayout:$androidxCoordinatorLayoutVersion"
+    implementation "androidx.core:core-splashscreen:$coreSplashScreenVersion"
+    implementation project(':capacitor-android')
+    testImplementation "junit:junit:$junitVersion"
+    androidTestImplementation "androidx.test.ext:junit:$androidxJunitVersion"
+    androidTestImplementation "androidx.test.espresso:espresso-core:$androidxEspressoCoreVersion"
+    implementation project(':capacitor-cordova-android-plugins')
+}
+
+apply from: 'capacitor.build.gradle'
+
+try {
+    def servicesJSON = file('google-services.json')
+    if (servicesJSON.text) {
+        apply plugin: 'com.google.gms.google-services'
+    }
+} catch(Exception e) {
+    logger.info("google-services.json not found, google-services plugin not applied. Push Notifications won't work")
+}
