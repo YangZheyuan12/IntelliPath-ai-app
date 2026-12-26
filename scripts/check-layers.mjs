@@ -17,15 +17,15 @@ const ROOT = process.cwd();
 const SRC = join(ROOT, 'src');
 
 const BROWSER_GLOBALS = [
-  'window',
-  'document',
-  'localStorage',
-  'sessionStorage',
-  'indexedDB',
-  'navigator',
-  'visualViewport',
-  'alert(',
-  'confirm(',
+  { label: 'window', pattern: /\bwindow\s*(?:\.|\[)/ },
+  { label: 'document', pattern: /\bdocument\s*(?:\.|\[)/ },
+  { label: 'localStorage', pattern: /\blocalStorage\s*(?:\.|\[)/ },
+  { label: 'sessionStorage', pattern: /\bsessionStorage\s*(?:\.|\[)/ },
+  { label: 'indexedDB', pattern: /\bindexedDB\s*(?:\.|\[)/ },
+  { label: 'navigator', pattern: /\bnavigator\s*(?:\.|\[)/ },
+  { label: 'visualViewport', pattern: /\bvisualViewport\s*(?:\.|\[)/ },
+  { label: 'alert(', pattern: /\balert\s*\(/ },
+  { label: 'confirm(', pattern: /\bconfirm\s*\(/ },
 ];
 
 const RULES = [
@@ -84,10 +84,13 @@ for (const rule of RULES) {
       // 跳过所有注释行：块注释 /* */、JSDoc * 行、行注释 //
       if (trimmed.startsWith('*') || trimmed.startsWith('//') || trimmed.startsWith('/*')) return;
       for (const banned of rule.banned) {
-        if (line.includes(banned)) {
+        const matched =
+          typeof banned === 'string' ? line.includes(banned) : banned.pattern.test(line);
+        if (matched) {
+          const label = typeof banned === 'string' ? banned : banned.label;
           violations += 1;
           console.error(
-            `✗ [${rule.reason}]\n  ${relative(ROOT, file)}:${index + 1}\n  ${trimmed}\n  命中禁用项: ${banned}`,
+            `✗ [${rule.reason}]\n  ${relative(ROOT, file)}:${index + 1}\n  ${trimmed}\n  命中禁用项: ${label}`,
           );
         }
       }

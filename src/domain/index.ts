@@ -4,3 +4,4 @@ export * from './sync';
 export * from './constants';
 export * from './ports';
 export * from './errors';
+export * from './contracts';
