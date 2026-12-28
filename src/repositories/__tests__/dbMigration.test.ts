@@ -88,16 +88,16 @@ async function makeV4(): Promise<string> {
   return name;
 }
 
-describe('Dexie v1 → v8 迁移', () => {
-  it('当前 schema 版本号是 9', () => {
-    expect(DB_VERSION).toBe(11);
+describe('Dexie v1 → v12 迁移', () => {
+  it('当前 schema 版本号是 12', () => {
+    expect(DB_VERSION).toBe(12);
   });
 
   it('v1 的三个老表（items / tasks / days）数据全部保留', async () => {
     const db = new AppDatabase(await makeV1());
     await db.open();
 
-    expect(db.verno).toBe(11);
+    expect(db.verno).toBe(12);
 
     const items = await db.items.toArray();
     const tasks = await db.tasks.toArray();
@@ -152,17 +152,18 @@ describe('Dexie v1 → v8 迁移', () => {
     db.close();
   });
 
-  it('全新安装（无老库）直接用当前版本建库，十六张表齐全', async () => {
+  it('全新安装（无老库）直接用当前版本建库，十八张表齐全', async () => {
     const db = new AppDatabase(`fresh-install-${counter++}`);
     await db.open();
 
-    expect(db.verno).toBe(11);
+    expect(db.verno).toBe(12);
     expect(db.tables.map((table) => table.name).sort()).toEqual([
       'account',
       'aiAnalyses',
       'commonTasks',
       'days',
       'entitlements',
+      'executionRecords',
       'inspirations',
       'itemImages',
       'items',
@@ -171,6 +172,7 @@ describe('Dexie v1 → v8 迁移', () => {
       'routines',
       'selfStatus',
       'syncMeta',
+      'taskCandidates',
       'taskImages',
       'tasks',
       'timeSlots',
@@ -188,7 +190,7 @@ describe('Dexie v1 → v8 迁移', () => {
     const db = new AppDatabase(await makeV4());
     await db.open();
 
-    expect(db.verno).toBe(11);
+    expect(db.verno).toBe(12);
     expect(db.tables.map((table) => table.name)).toContain('taskImages');
 
     const images = await db.itemImages.toArray();
@@ -217,7 +219,7 @@ describe('Dexie v1 → v8 迁移', () => {
     const db = new AppDatabase(await makeV4());
     await db.open();
 
-    expect(db.verno).toBe(11);
+    expect(db.verno).toBe(12);
     expect(db.tables.map((table) => table.name)).toContain('syncMeta');
 
     await db.syncMeta.put({

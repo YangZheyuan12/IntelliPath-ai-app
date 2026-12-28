@@ -16,6 +16,8 @@ import { IndexedDbEntitlementRepository } from './IndexedDbEntitlementRepository
 import { IndexedDbAiAnalysisRepository } from './IndexedDbAiAnalysisRepository';
 import { LocalSettingsRepository } from './LocalSettingsRepository';
 import { IndexedDbSyncStateRepository } from './IndexedDbSyncStateRepository';
+import { IndexedDbTaskCandidateRepository } from './IndexedDbTaskCandidateRepository';
+import { IndexedDbExecutionRecordRepository } from './IndexedDbExecutionRecordRepository';
 
 export { db };
 export { IndexedDbItemRepository } from './IndexedDbItemRepository';
@@ -38,6 +40,8 @@ export {
   MemorySyncStateRepository,
 } from './IndexedDbSyncStateRepository';
 export { MemorySyncGateway } from './MemorySyncGateway';
+export { IndexedDbTaskCandidateRepository } from './IndexedDbTaskCandidateRepository';
+export { IndexedDbExecutionRecordRepository } from './IndexedDbExecutionRecordRepository';
 
 /**
  * 全项目**唯一**的仓储装配点。
@@ -61,5 +65,7 @@ export function createRepositories(): Repositories {
     settings: new LocalSettingsRepository(),
     aiAnalyses: new IndexedDbAiAnalysisRepository(db),
     syncState: new IndexedDbSyncStateRepository(db),
+    taskCandidates: new IndexedDbTaskCandidateRepository(db),
+    executionRecords: new IndexedDbExecutionRecordRepository(db),
   };
 }

@@ -1,0 +1,260 @@
+import type { TimeSlotRepository } from '@/domain/ports';
+import type { TimeSlot } from '@/domain/types';
+import type {
+  ConfirmedTaskCandidate,
+  CommandMeta,
+  ContextProvider,
+  ContractMeta,
+  ExecutionLearningPort,
+  ExecutionRecord,
+  IanaTimeZone,
+  LocalDate,
+  PersonalContextProvider,
+  PlanCommittedEvent,
+  PlanProposal,
+  ReminderPayload,
+  ReminderExecutorPort,
+  ReminderRegistration,
+  TaskCandidate,
+} from '@/domain/contracts';
+import { DomainError } from '@/domain/errors';
+import type { Clock } from '@/services/clock';
+import type { IntakeService, TaskExtractionPort } from '@/services/intake';
+import type { PlanCommitService, PlanningService } from '@/services/planning';
+import { localMinuteToUnix, unixToLocalMinute } from '@/services/planning';
+
+interface Dependencies {
+  clock: Clock;
+  newId: (prefix: string) => string;
+  createMeta: (producer: 'A' | 'B' | 'C' | 'D', correlationId?: string) => ContractMeta;
+  extractor: TaskExtractionPort;
+  intake: IntakeService;
+  context: ContextProvider;
+  personalContext: PersonalContextProvider;
+  planning: PlanningService;
+  planCommit: PlanCommitService;
+  reminderExecutor: ReminderExecutorPort;
+  executionLearning: ExecutionLearningPort;
+  timeSlots: TimeSlotRepository;
+}
+
+export interface PlannedLoopResult {
+  candidate: ConfirmedTaskCandidate;
+  taskId: string;
+  proposal: PlanProposal;
+}
+
+export interface CommittedLoopResult extends PlannedLoopResult {
+  committed: PlanCommittedEvent;
+  timeSlots: TimeSlot[];
+  reminderRegistrations: ReminderRegistration[];
+  reminderPayloads: ReminderPayload[];
+}
+
+export interface CompletedLoopResult {
+  timeSlot: TimeSlot;
+  executionRecord: ExecutionRecord;
+}
+
+function unwrap<T>(result: { ok: true; data: T } | { ok: false; error: { message: string } }): T {
+  if (!result.ok) throw new DomainError(result.error.message);
+  return result.data;
+}
+
+/**
+ * 第三部分最短闭环的应用编排器。
+ * 各业务能力均通过冻结契约调用；本类不读取任何模块 Store 或原生实现。
+ */
+export class ShortestLoopService {
+  constructor(private readonly deps: Dependencies) {}
+
+  async discoverFromText(text: string, userId = 'demo-user'): Promise<TaskCandidate> {
+    const trimmed = text.trim();
+    if (!trimmed) throw new DomainError('请先输入一段待识别内容');
+    const now = this.deps.clock.now();
+    const candidates = await this.deps.extractor.extract([{
+      sourceId: this.deps.newId('source'),
+      userId,
+      text: trimmed,
+      evidence: {
+        sourceType: 'share_text',
+        sourceApp: '最短闭环演示',
+        excerpt: trimmed.slice(0, 160),
+        capturedAt: now,
+        confidence: 1,
+      },
+    }]);
+    const candidate = candidates[0];
+    if (!candidate) throw new DomainError('没有从这段内容中识别出任务');
+    await this.deps.intake.save([candidate]);
+    return candidate;
+  }
+
+  async approveAndPlan(input: {
+    candidateId: string;
+    date: LocalDate;
+    timeZone: IanaTimeZone;
+    userId: string;
+  }): Promise<PlannedLoopResult> {
+    const candidate = await this.deps.intake.approve(input.candidateId);
+    if (candidate.userId !== input.userId) throw new DomainError('任务不属于当前用户');
+    const correlationId = this.deps.newId('flow');
+    const planningMeta = this.deps.createMeta('B', correlationId);
+    const [personalResult, contextResult, existing] = await Promise.all([
+      this.deps.personalContext.getPersonalContext({
+        meta: planningMeta,
+        userId: input.userId,
+        date: input.date,
+        timeZone: input.timeZone,
+      }),
+      this.deps.context.getContext({
+        meta: planningMeta,
+        userId: input.userId,
+        timeZone: input.timeZone,
+        at: planningMeta.producedAt,
+        requiredCapabilities: ['network', 'resources'],
+      }),
+      this.deps.timeSlots.listByDate(input.date),
+    ]);
+    const personalContext = unwrap(personalResult);
+    const contextSnapshot = unwrap(contextResult);
+    const existingSlots = existing.map((slot) => ({
+      id: slot.id,
+      taskId: slot.taskId,
+      planId: slot.planId,
+      revision: slot.sourcePlanRevision,
+      date: slot.date,
+      startAt: localMinuteToUnix(input.date, slot.startMin, input.timeZone),
+      endAt: localMinuteToUnix(
+        input.date,
+        slot.endMin > slot.startMin ? slot.endMin : slot.startMin + 30,
+        input.timeZone,
+      ),
+      movable: true,
+    }));
+    const taskId = this.deps.newId('task');
+    const { evidence, ...candidateSnapshot } = candidate;
+    const proposal = await this.deps.planning.propose({
+      meta: planningMeta,
+      userId: input.userId,
+      date: input.date,
+      timeZone: input.timeZone,
+      tasks: [{
+        taskId,
+        candidateId: candidate.id,
+        candidateRevision: candidate.revision,
+        candidate: candidateSnapshot,
+        evidenceSummary: evidence.map(({ excerpt, confidence }) => ({ excerpt, confidence })),
+      }],
+      existingSlots,
+      personalContext,
+      contextSnapshot,
+      confirmedTravel: [],
+    });
+    return { candidate, taskId, proposal };
+  }
+
+  async commitPlan(
+    planned: PlannedLoopResult,
+    _timeZone: IanaTimeZone,
+  ): Promise<CommittedLoopResult> {
+    const commitMeta: CommandMeta = {
+      ...this.deps.createMeta('B'),
+      idempotencyKey: `commit-plan:${planned.proposal.planId}:${planned.proposal.revision}`,
+    };
+    const result = await this.deps.planCommit.commit(planned.proposal, {
+      meta: commitMeta,
+      userId: planned.proposal.userId,
+      planId: planned.proposal.planId,
+      proposalId: planned.proposal.proposalId,
+      alternativeId: planned.proposal.recommendedAlternativeId,
+      expectedPlanRevision: planned.proposal.revision,
+    });
+    const reminderRegistrations: ReminderRegistration[] = [];
+    for (const payload of result.reminderPayloads) {
+      const registration = unwrap(await this.deps.reminderExecutor.execute({
+        type: 'schedule',
+        meta: {
+          ...this.deps.createMeta('B', commitMeta.correlationId),
+          idempotencyKey: `schedule-reminder:${payload.reminderId}:${payload.planRevision}`,
+        },
+        expectedPlanRevision: payload.planRevision,
+        payload,
+      }));
+      reminderRegistrations.push(registration);
+    }
+    return {
+      ...planned,
+      committed: result.event,
+      timeSlots: result.timeSlots,
+      reminderRegistrations,
+      reminderPayloads: result.reminderPayloads,
+    };
+  }
+
+  async completeFromNotification(
+    committed: CommittedLoopResult,
+    taskId: string,
+    timeZone: IanaTimeZone,
+  ): Promise<CompletedLoopResult> {
+    const plannedSlot = committed.committed.plan.slots.find((slot) => slot.taskId === taskId);
+    if (!plannedSlot) throw new DomainError('计划中找不到待完成任务');
+    const slots = await this.deps.timeSlots.listByDate(committed.committed.plan.date);
+    const current = slots.find((slot) => slot.id === plannedSlot.slotId);
+    if (!current) throw new DomainError('时间轴中找不到已提交的时间段');
+    const now = this.deps.clock.now();
+    const actionMinute = unixToLocalMinute(now, current.date, timeZone);
+    const actualStartMin = current.actualStartMin ?? Math.min(current.startMin, actionMinute);
+    const completed: TimeSlot = {
+      ...current,
+      done: true,
+      actualStartMin,
+      actualEndMin: Math.max(actionMinute, actualStartMin),
+      updatedAt: now,
+    };
+    await this.deps.timeSlots.upsertMany([completed]);
+
+    const sourceEventId = `notification:${committed.committed.plan.planId}:${taskId}:complete`;
+    const idempotencyKey = `execution:${sourceEventId}`;
+    const executionRecord: ExecutionRecord = {
+      id: `execution:${sourceEventId}`,
+      userId: committed.committed.userId,
+      sourceEventId,
+      idempotencyKey,
+      taskId,
+      planId: committed.committed.plan.planId,
+      planRevision: committed.committed.plan.revision,
+      plannedStartAt: plannedSlot.startAt,
+      plannedEndAt: plannedSlot.endAt,
+      actualActionAt: now,
+      actualStartAt: Math.min(localMinuteToUnix(current.date, actualStartMin, timeZone), now),
+      actualEndAt: now,
+      action: 'complete',
+      source: 'notification',
+    };
+    unwrap(await this.deps.executionLearning.recordExecution({
+      meta: {
+        ...this.deps.createMeta('C', committed.committed.meta.correlationId),
+        idempotencyKey,
+      },
+      record: executionRecord,
+    }));
+
+    const reminder = committed.reminderPayloads.find((item) => item.taskId === taskId);
+    if (reminder) {
+      unwrap(await this.deps.reminderExecutor.execute({
+        type: 'cancel',
+        meta: {
+          ...this.deps.createMeta('B', committed.committed.meta.correlationId),
+          idempotencyKey: `cancel-reminder:${reminder.reminderId}:${reminder.planRevision}`,
+        },
+        userId: reminder.userId,
+        planId: reminder.planId,
+        reminderId: reminder.reminderId,
+        expectedPlanRevision: reminder.planRevision,
+        reason: 'task_completed',
+      }));
+    }
+    return { timeSlot: completed, executionRecord };
+  }
+}

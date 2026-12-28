@@ -13,6 +13,7 @@ import type {
   TaskImage,
   TimeSlot,
 } from '@/domain/types';
+import type { ExecutionRecord, TaskCandidate } from '@/domain/contracts';
 import type { SyncMetaTable } from './schema';
 import { DB_NAME, DB_VERSION, STORES } from './schema';
 
@@ -41,6 +42,10 @@ export class AppDatabase extends Dexie {
   syncMeta!: EntityTable<SyncMetaTable, 'key'>;
   /** AI 分析历史缓存（落本地，便于复查；纯本机数据） */
   aiAnalyses!: EntityTable<AiAnalysisRecord, 'id'>;
+  /** A 模块权威保存的待确认任务。 */
+  taskCandidates!: EntityTable<TaskCandidate, 'id'>;
+  /** D 模块权威保存的执行事实。 */
+  executionRecords!: EntityTable<ExecutionRecord, 'id'>;
 
   constructor(name: string = DB_NAME) {
     super(name);

@@ -23,6 +23,7 @@ import type {
 } from './types';
 import type { SectionKey } from './enums';
 import type { SyncPullPage, SyncPushAck, SyncRow, SyncState } from './sync';
+import type { ExecutionRecord, TaskCandidate } from './contracts';
 
 /**
  * 仓储端口（接口）。
@@ -369,6 +370,23 @@ export interface AiAnalysisRepository {
   get(id: string): Promise<AiAnalysisRecord | undefined>;
 }
 
+/** A 模块的待确认任务仓储。原始内容只由 A 保存，其他模块只接收确认后的契约。 */
+export interface TaskCandidateRepository {
+  get(id: string): Promise<TaskCandidate | undefined>;
+  listPending(): Promise<TaskCandidate[]>;
+  listAll(): Promise<TaskCandidate[]>;
+  upsertMany(candidates: TaskCandidate[]): Promise<void>;
+  delete(id: string): Promise<void>;
+}
+
+/** D 模块的执行事实仓储；sourceEventId 唯一，保证事件重放幂等。 */
+export interface ExecutionRecordRepository {
+  getBySourceEvent(sourceEventId: string): Promise<ExecutionRecord | undefined>;
+  listByTask(taskId: string): Promise<ExecutionRecord[]>;
+  listRecent(limit?: number): Promise<ExecutionRecord[]>;
+  putIfAbsent(record: ExecutionRecord): Promise<boolean>;
+}
+
 /** 全部仓储的集合，由 repositories/index.ts 装配后注入 */
 export interface Repositories {
   items: ItemRepository;
@@ -387,6 +405,8 @@ export interface Repositories {
    * AI 分析历史缓存（落本地，便于复查；不参与同步，属纯本机数据）。
    */
   aiAnalyses: AiAnalysisRepository;
+  taskCandidates: TaskCandidateRepository;
+  executionRecords: ExecutionRecordRepository;
   /**
    * 同步状态（deviceId / 双游标 / 时钟偏移）。
    *

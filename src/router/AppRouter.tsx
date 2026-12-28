@@ -10,6 +10,11 @@ import { TimetableImportPage } from '@/pages/TimetableImportPage';
 import { CalendarPage } from '@/pages/CalendarPage';
 import { MePage } from '@/pages/MePage';
 import { AiAnalysisPage } from '@/pages/AiAnalysisPage';
+import { TaskInboxPage } from '@/pages/TaskInboxPage';
+import { PlanningPage } from '@/pages/PlanningPage';
+import { ChangePreviewPage } from '@/pages/ChangePreviewPage';
+import { InsightsPage } from '@/pages/InsightsPage';
+import { ShortestLoopPage } from '@/pages/ShortestLoopPage';
 
 /**
  * 路由。
@@ -34,6 +39,11 @@ export function AppRouter() {
           <Route path="/calendar" element={<CalendarPage />} />
           <Route path="/me" element={<MePage />} />
           <Route path="/ai/analysis" element={<AiAnalysisPage />} />
+          <Route path="/intake" element={<TaskInboxPage />} />
+          <Route path="/planning" element={<PlanningPage />} />
+          <Route path="/planning/change-preview" element={<ChangePreviewPage />} />
+          <Route path="/insights" element={<InsightsPage />} />
+          <Route path="/demo/shortest-loop" element={<ShortestLoopPage />} />
           <Route path="*" element={<Navigate to="/today" replace />} />
         </Route>
       </Routes>
