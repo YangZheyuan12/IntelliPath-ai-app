@@ -318,7 +318,15 @@ export function TimelinePage() {
             </button>
           </div>
         ) : (
-          <div className="flex items-center justify-end gap-4">
+          <div className="flex flex-wrap items-center justify-end gap-x-4 gap-y-2">
+            <button
+              type="button"
+              onClick={() => navigate('/demo/shortest-loop')}
+              className="press inline-flex items-center gap-1.5 text-caption text-accent active:opacity-60"
+            >
+              <Icon name="bulb" size={13} />
+              智能排程
+            </button>
             <button
               type="button"
               onClick={startSelecting}

@@ -23,6 +23,7 @@ export default defineConfig({
   },
   test: {
     environment: 'node',
+    setupFiles: ['src/test/setup.ts'],
     // ⚠️ 改这里的扩展名时，必须同步改 scripts/check-test-baseline.mjs 的
     // collectTestFiles()（它按 *.test.ts 收文件）。两边不一致会造成
     // 「vitest 不跑、strict 也不跑」的双漏。

@@ -14,6 +14,21 @@ import { AiService } from '@/services/aiService';
 import { createAiGateway } from '@/platform/ai';
 import { SecureAiKeyStore } from '@/platform/ai/secureAiKeyStore';
 import { PURGE_AFTER_MS } from '@/domain/constants';
+import { newId } from '@/services/idService';
+import { createContractMetaFactory } from '@/services/contracts';
+import { IntakeService } from '@/services/intake';
+import { RuleBasedIntakeExtractor } from '@/platform/intakeAi';
+import {
+  MvpPlanningEngine,
+  PlanCommitService,
+  PlanningService,
+} from '@/services/planning';
+import { DemoContextProvider, MemoryReminderExecutor } from '@/services/context';
+import {
+  DemoPersonalContextProvider,
+  ExecutionLearningService,
+} from '@/services/personalization';
+import { ShortestLoopService } from '@/services/demo';
 
 /**
  * 依赖装配。
@@ -25,6 +40,42 @@ import { PURGE_AFTER_MS } from '@/domain/constants';
 export const repos: Repositories = createRepositories();
 export const clock: Clock = systemClock;
 export const undoService = new UndoService(clock);
+
+/*
+ * IntelliPath 最短闭环装配。
+ * 固定上下文与本地规则提取器都是可替换适配器；编排器只依赖冻结契约。
+ */
+const contractMetaFactories = {
+  A: createContractMetaFactory('A', clock, () => newId('request')),
+  B: createContractMetaFactory('B', clock, () => newId('request')),
+  C: createContractMetaFactory('C', clock, () => newId('request')),
+  D: createContractMetaFactory('D', clock, () => newId('request')),
+};
+const createContractMeta = (producer: keyof typeof contractMetaFactories, correlationId?: string) =>
+  contractMetaFactories[producer](correlationId);
+const intakeService = new IntakeService(repos.taskCandidates, clock);
+const planningService = new PlanningService(new MvpPlanningEngine({ newId, now: () => clock.now() }));
+const planCommitService = new PlanCommitService(repos.timeSlots, clock, newId);
+const reminderExecutor = new MemoryReminderExecutor();
+const executionLearning = new ExecutionLearningService(
+  repos.executionRecords,
+  () => createContractMeta('D'),
+);
+
+export const shortestLoopService = new ShortestLoopService({
+  clock,
+  newId,
+  createMeta: createContractMeta,
+  extractor: new RuleBasedIntakeExtractor({ newId: () => newId('candidate') }),
+  intake: intakeService,
+  context: new DemoContextProvider(),
+  personalContext: new DemoPersonalContextProvider(),
+  planning: planningService,
+  planCommit: planCommitService,
+  reminderExecutor,
+  executionLearning,
+  timeSlots: repos.timeSlots,
+});
 
 /*
  * 账号与权益装配（本地优先：全部端点都是本机实现，零网络请求）。

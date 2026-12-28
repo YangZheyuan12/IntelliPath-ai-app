@@ -1,5 +1,6 @@
 import type {
   Confidence,
+  CommandMeta,
   ContractMeta,
   ContractResult,
   EntityId,
@@ -7,6 +8,7 @@ import type {
   LocalDate,
   MinuteOfDay,
   UnixMs,
+  EventMeta,
 } from './common';
 import type { ExecutionActionEvent } from './context';
 
@@ -47,6 +49,8 @@ export interface PersonalContextProvider {
 }
 
 export interface ReminderPreferenceSnapshot {
+  userId: EntityId;
+  timeZone: IanaTimeZone;
   revision: number;
   quietWindows: Array<{ startMin: MinuteOfDay; endMin: MinuteOfDay }>;
   allowSound: boolean;
@@ -56,9 +60,24 @@ export interface ReminderPreferenceSnapshot {
   validUntil: UnixMs;
 }
 
+export interface ReminderPreferenceQuery {
+  meta: ContractMeta;
+  userId: EntityId;
+  date: LocalDate;
+  timeZone: IanaTimeZone;
+}
+
+export interface ReminderPreferenceProvider {
+  getReminderPreferences(
+    query: ReminderPreferenceQuery,
+  ): Promise<ContractResult<ReminderPreferenceSnapshot>>;
+}
+
 export interface ExecutionRecord {
   id: EntityId;
+  userId: EntityId;
   sourceEventId: string;
+  idempotencyKey: string;
   taskId: EntityId;
   planId: EntityId;
   planRevision: number;
@@ -74,11 +93,19 @@ export interface ExecutionRecord {
 
 /** C/B 调用、D 实现的执行学习端口。 */
 export interface ExecutionLearningPort {
-  recordExecution(record: ExecutionRecord): Promise<ContractResult<{ stored: true }>>;
+  recordExecution(
+    command: RecordExecutionCommand,
+  ): Promise<ContractResult<{ stored: true }>>;
+}
+
+export interface RecordExecutionCommand {
+  meta: CommandMeta;
+  record: ExecutionRecord;
 }
 
 export interface RhythmInsight {
   id: EntityId;
+  userId: EntityId;
   insightType: 'duration_estimate' | 'focus_window' | 'snooze_pattern' | 'recovery_need';
   taskCategory?: string;
   conclusion: string;
@@ -88,11 +115,24 @@ export interface RhythmInsight {
   createdAt: UnixMs;
 }
 
-export interface PersonalContextChangedEvent {
-  eventId: string;
+export interface RhythmInsightDecisionCommand {
+  meta: CommandMeta;
   userId: EntityId;
+  insightId: EntityId;
+  decision: 'accepted' | 'rejected';
+}
+
+export interface RhythmInsightPort {
+  decideInsight(
+    command: RhythmInsightDecisionCommand,
+  ): Promise<ContractResult<RhythmInsight>>;
+}
+
+export interface PersonalContextChangedEvent {
+  meta: EventMeta;
+  userId: EntityId;
+  context: PersonalContext;
   previousRevision: number;
   currentRevision: number;
   changedFields: string[];
-  occurredAt: UnixMs;
 }

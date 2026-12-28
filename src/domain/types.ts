@@ -222,6 +222,10 @@ export interface TimeSlot {
    * 手工添加的时间段一律为 null，不受课表管理影响。
    */
   seriesId?: string | null;
+  /** 智能计划追溯字段；手工时间段为空。 */
+  planId?: string;
+  taskId?: string;
+  sourcePlanRevision?: number;
 }
 
 /** 新建时间段时的必填输入 */
