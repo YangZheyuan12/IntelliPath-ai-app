@@ -15,6 +15,8 @@ import { PlanningPage } from '@/pages/PlanningPage';
 import { ChangePreviewPage } from '@/pages/ChangePreviewPage';
 import { InsightsPage } from '@/pages/InsightsPage';
 import { ShortestLoopPage } from '@/pages/ShortestLoopPage';
+import { TravelPlanningPage } from '@/pages/TravelPlanningPage';
+import { ContextIntegrationPage } from '@/pages/ContextIntegrationPage';
 
 /**
  * 路由。
@@ -41,6 +43,8 @@ export function AppRouter() {
           <Route path="/ai/analysis" element={<AiAnalysisPage />} />
           <Route path="/intake" element={<TaskInboxPage />} />
           <Route path="/planning" element={<PlanningPage />} />
+          <Route path="/planning/travel" element={<TravelPlanningPage />} />
+          <Route path="/planning/integration" element={<ContextIntegrationPage />} />
           <Route path="/planning/change-preview" element={<ChangePreviewPage />} />
           <Route path="/insights" element={<InsightsPage />} />
           <Route path="/demo/shortest-loop" element={<ShortestLoopPage />} />

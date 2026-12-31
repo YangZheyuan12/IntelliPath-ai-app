@@ -1,10 +1,20 @@
-import { registerPlugin } from '@capacitor/core';
+import { registerPlugin, type PluginListenerHandle } from '@capacitor/core';
+import type { WidgetBridge } from '@/domain/widget';
+import type { GeofenceBridge } from '@/services/context/geofenceService';
 
-export interface NativeContextPlugin {
+export interface NativeContextPlugin extends WidgetBridge, GeofenceBridge {
+  getWidgetLaunch(): Promise<{ available: boolean; date?: string }>;
+  addListener(event: 'widgetLaunch', listener: () => void): Promise<PluginListenerHandle>;
   getPermissionState(): Promise<{
     notification: 'granted' | 'denied' | 'prompt';
     foregroundLocation: 'granted' | 'denied' | 'prompt';
     backgroundLocation: 'granted' | 'denied' | 'prompt';
+  }>;
+  requestGeofencePermissions(options?: { step?: 'foreground' | 'background' | 'notification' }): Promise<{
+    foregroundLocation: 'granted' | 'denied' | 'prompt';
+    backgroundLocation: 'granted' | 'denied' | 'prompt';
+    notification: 'granted' | 'denied' | 'prompt';
+    requested: boolean;
   }>;
 }
 

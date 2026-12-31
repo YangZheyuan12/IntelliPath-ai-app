@@ -71,9 +71,10 @@ export interface TravelPlanRequest {
   currency?: string;
   departureAfter?: UnixMs;
   constraints?: {
-    avoidModes?: Array<'walk' | 'bike' | 'bus' | 'drive'>;
-    maxDurationMin?: number;
-    avoidTolls?: boolean;
+      avoidModes?: Array<'walk' | 'bike' | 'bus' | 'drive'>;
+      maxDurationMin?: number;
+      bufferMin?: number;
+      avoidTolls?: boolean;
     notes?: string[];
   };
   weather?: WeatherContext;

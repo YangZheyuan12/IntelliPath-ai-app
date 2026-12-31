@@ -33,5 +33,9 @@ export function timeSlotAdapter(input: TimeSlotAdapterInput): TimeSlot {
     planId: plan.planId,
     taskId: slot.taskId,
     sourcePlanRevision: plan.revision,
+    userId: plan.userId,
+    timeZone: plan.timeZone,
+    locationLabel: slot.location?.label,
+    planningReasons: [...slot.reasons],
   };
 }
