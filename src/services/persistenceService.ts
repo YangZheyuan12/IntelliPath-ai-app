@@ -38,6 +38,7 @@ export class PersistenceService {
   private dirtyTimeSlots = new Map<string, TimeSlot>();
   private dirtyInspirations = new Map<string, Inspiration>();
   private readonly flushDebounced: Debounced<[]>;
+  private flushing?: Promise<void>;
 
   constructor(
     private readonly repos: Repositories,
@@ -105,6 +106,17 @@ export class PersistenceService {
   }
 
   async flush(reason: FlushReason = 'manual'): Promise<void> {
+    if (this.flushing) {
+      await this.flushing;
+      if (this.hasPending()) await this.flush(reason);
+      return;
+    }
+    this.flushing = this.flushBatch(reason);
+    try { await this.flushing; }
+    finally { this.flushing = undefined; }
+  }
+
+  private async flushBatch(reason: FlushReason): Promise<void> {
     if (!this.hasPending()) return;
     this.flushDebounced.cancel();
 
@@ -142,13 +154,13 @@ export class PersistenceService {
       );
     } catch (error) {
       // 写失败要把脏数据放回去，否则这条改动就永久丢了
-      for (const item of items) this.dirtyItems.set(item.id, item);
-      for (const task of tasks) this.dirtyTasks.set(task.id, task);
+      for (const item of items) if (!this.dirtyItems.has(item.id)) this.dirtyItems.set(item.id, item);
+      for (const task of tasks) if (!this.dirtyTasks.has(task.id)) this.dirtyTasks.set(task.id, task);
       for (const completion of pinCompletions)
-        this.dirtyPinCompletions.set(completion.id, completion);
-      for (const selfStatus of selfStatuses) this.dirtySelfStatus.set(selfStatus.date, selfStatus);
-      for (const slot of timeSlots) this.dirtyTimeSlots.set(slot.id, slot);
-      for (const row of inspirations) this.dirtyInspirations.set(row.id, row);
+        if (!this.dirtyPinCompletions.has(completion.id)) this.dirtyPinCompletions.set(completion.id, completion);
+      for (const selfStatus of selfStatuses) if (!this.dirtySelfStatus.has(selfStatus.date)) this.dirtySelfStatus.set(selfStatus.date, selfStatus);
+      for (const slot of timeSlots) if (!this.dirtyTimeSlots.has(slot.id)) this.dirtyTimeSlots.set(slot.id, slot);
+      for (const row of inspirations) if (!this.dirtyInspirations.has(row.id)) this.dirtyInspirations.set(row.id, row);
       this.sink.onError?.(error);
     }
   }

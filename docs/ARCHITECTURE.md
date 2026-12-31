@@ -3248,7 +3248,7 @@ native 用例红；续费不顺延 → purchase 用例红；鉴权码尝试上�
 | R-024 | 空状态引导 + 示例数据 | P1；`EmptyState` / `feedback/` |
 | R-025 | 云端同步 | P2；落点预留 `repositories/CloudRepository.stub.ts`（Repository 切换即可） |
 | R-026 | 图谱视图 | P2，未实现 |
-| R-027 | 提醒通知（系统级） | P2，未实现（P0 仅应用内提醒，见 R-036） |
+| R-027 | 提醒通知（系统级） | C 模块第三阶段已实现：Capacitor Local Notifications、三类渠道、通知动作和权限降级；Web/小程序继续走各自适配器 |
 | R-028 | 标签系统 | P2，未实现 |
 | R-029 | 周报自动生成 | P2，未实现 |
 | R-030 | **自我状态 SelfStatus**（取代 R-004 / R-014） | `DailySelfStatus`（`domain/types.ts`）/ `SelfStatusRepository` / `SelfStatusCard` / `useDayStore.loadSelfStatus` / Dexie 表 `selfStatus: '&date'` → 详见 §9-B |

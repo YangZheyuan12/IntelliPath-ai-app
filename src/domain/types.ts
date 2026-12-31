@@ -226,6 +226,11 @@ export interface TimeSlot {
   planId?: string;
   taskId?: string;
   sourcePlanRevision?: number;
+  /** 智能计划的展示快照；非索引字段，兼容旧时间轴数据。 */
+  userId?: string;
+  timeZone?: string;
+  locationLabel?: string;
+  planningReasons?: string[];
 }
 
 /** 新建时间段时的必填输入 */

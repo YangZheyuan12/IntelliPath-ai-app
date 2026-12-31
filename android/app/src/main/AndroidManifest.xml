@@ -36,6 +36,19 @@
 
         </activity>
 
+        <receiver android:name=".context.ActionWidgetProvider" android:exported="false"
+            android:label="IntelliPath 行动组件">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.TIME_SET" />
+                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+            </intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/action_widget_info" />
+        </receiver>
+        <receiver android:name=".context.WidgetActionReceiver" android:exported="false" />
+        <receiver android:name=".context.GeofenceBroadcastReceiver" android:exported="false" />
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"
@@ -50,6 +63,7 @@
     <!-- Permissions -->
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <!-- IntelliPath C 模块能力声明；运行时权限由原生桥接按需申请。 -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />

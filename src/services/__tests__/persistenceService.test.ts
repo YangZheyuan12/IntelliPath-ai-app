@@ -29,6 +29,40 @@ function fakeRepos() {
  */
 const tick = () => vi.advanceTimersByTimeAsync(0);
 
+describe('PersistenceService — 组件同步前等待保存', () => {
+  it('第二个 flush 等待进行中的写入及随后新增的编辑', async () => {
+    let release!: () => void;
+    repos.timeSlots.upsertMany.mockImplementationOnce(() => new Promise<undefined>(resolve => { release = () => resolve(undefined); }));
+    const persistence = new PersistenceService(repos as never);
+    persistence.markTimeSlot(makeSlot({ id: 's1', content: '第一版' }));
+    const first = persistence.flush();
+    await tick();
+    persistence.markTimeSlot(makeSlot({ id: 's1', content: '最新版' }));
+    let settled = false;
+    const second = persistence.flush().then(() => { settled = true; });
+    await tick();
+    expect(settled).toBe(false);
+    release();
+    await Promise.all([first, second]);
+    expect(repos.timeSlots.upsertMany).toHaveBeenLastCalledWith([expect.objectContaining({ content: '最新版' })]);
+    expect(persistence.hasPending()).toBe(false);
+  });
+
+  it('旧批次失败不会覆盖在途新增的编辑', async () => {
+    let fail!: (error: Error) => void;
+    repos.timeSlots.upsertMany.mockImplementationOnce(() => new Promise<undefined>((_, reject) => { fail = reject; }));
+    const persistence = new PersistenceService(repos as never);
+    persistence.markTimeSlot(makeSlot({ id: 's1', content: '旧版' }));
+    const first = persistence.flush();
+    await tick();
+    persistence.markTimeSlot(makeSlot({ id: 's1', content: '新版' }));
+    fail(new Error('disk full'));
+    await first;
+    await persistence.flush();
+    expect(repos.timeSlots.upsertMany).toHaveBeenLastCalledWith([expect.objectContaining({ content: '新版' })]);
+  });
+});
+
 let repos: ReturnType<typeof fakeRepos>;
 
 beforeEach(() => {

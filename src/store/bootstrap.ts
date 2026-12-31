@@ -1,6 +1,7 @@
 import type { Repositories } from '@/domain/ports';
 import { toAppError } from '@/domain/errors';
-import { createRepositories } from '@/repositories';
+import { createRepositories, db } from '@/repositories';
+import { IndexedDbWidgetRepository } from '@/repositories/IndexedDbWidgetRepository';
 import { systemClock, type Clock } from '@/services/clock';
 import { AuthService } from '@/services/authService';
 import { LocalAuthGateway } from '@/platform/auth/localAuthGateway';
@@ -23,12 +24,20 @@ import {
   PlanCommitService,
   PlanningService,
 } from '@/services/planning';
-import { DemoContextProvider, MemoryReminderExecutor } from '@/services/context';
+import {
+  ContextExecutionCoordinator,
+  DelegatingReminderExecutor,
+  DemoContextProvider,
+  MemoryContextEventBus,
+  MemoryReminderExecutor,
+  TimelineExecutionApplier,
+} from '@/services/context';
 import {
   DemoPersonalContextProvider,
   ExecutionLearningService,
 } from '@/services/personalization';
 import { ShortestLoopService } from '@/services/demo';
+import { MockTravelPlanner, TravelNegotiationService } from '@/services/travel';
 
 /**
  * 依赖装配。
@@ -38,6 +47,7 @@ import { ShortestLoopService } from '@/services/demo';
  */
 
 export const repos: Repositories = createRepositories();
+export const widgetRepository = new IndexedDbWidgetRepository(db);
 export const clock: Clock = systemClock;
 export const undoService = new UndoService(clock);
 
@@ -56,11 +66,29 @@ const createContractMeta = (producer: keyof typeof contractMetaFactories, correl
 const intakeService = new IntakeService(repos.taskCandidates, clock);
 const planningService = new PlanningService(new MvpPlanningEngine({ newId, now: () => clock.now() }));
 const planCommitService = new PlanCommitService(repos.timeSlots, clock, newId);
-const reminderExecutor = new MemoryReminderExecutor();
+export const reminderExecutor = new DelegatingReminderExecutor(new MemoryReminderExecutor());
+export const travelPlanner = new MockTravelPlanner();
+export const travelNegotiationService = new TravelNegotiationService(travelPlanner);
 const executionLearning = new ExecutionLearningService(
   repos.executionRecords,
   () => createContractMeta('D'),
 );
+export const contextEventBus = new MemoryContextEventBus();
+const timelineExecutionApplier = new TimelineExecutionApplier(repos.timeSlots);
+export const contextExecutionCoordinator = new ContextExecutionCoordinator({
+  reminderExecutor,
+  executionLearning,
+  createMeta: (correlationId) => createContractMeta('C', correlationId),
+  now: () => clock.now(),
+  newId,
+  sinks: {
+    publishExecutionAction: async (event) => {
+      await timelineExecutionApplier.apply(event);
+      await contextEventBus.publishExecutionAction(event);
+    },
+    publishContextChanged: (event) => contextEventBus.publishContextChanged(event),
+  },
+});
 
 export const shortestLoopService = new ShortestLoopService({
   clock,

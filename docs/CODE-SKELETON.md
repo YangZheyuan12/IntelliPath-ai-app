@@ -23,4 +23,14 @@
 
 ## 下一阶段替换点
 
+C 模块第三阶段已增加 Android 系统通知：三类通知渠道、完成/延后/重排动作、pending 恢复、权限降级和执行事件转发。实现边界与验收见 [SYSTEM-NOTIFICATIONS.md](SYSTEM-NOTIFICATIONS.md)。
+
+C 模块第四阶段已增加 Android 桌面行动组件：原生快照、持久化操作队列、B 执行策略与 IndexedDB 原子消费。实现边界、构建命令和真机验收见 [ANDROID-WIDGET.md](ANDROID-WIDGET.md)。
+
+C 模块第五阶段已增加地理围栏规则验证、Android GeofencingClient 注册/删除/查询、后台广播接收器和通知降级。实现边界、权限分阶段申请及真机验收见 [ANDROID-GEOFENCE.md](ANDROID-GEOFENCE.md)。
+
+C 模块第六阶段已增加出行规划与双方协定的纯前端最短闭环：方案比较、预算/时间/天气过滤、用户修改后重新计算、版本化确认，以及向 B 传递 `confirmedTravel`。入口和算法边界见 [TRAVEL-NEGOTIATION.md](TRAVEL-NEGOTIATION.md)。当前不接真实地图/天气，也不直接写入正式 `TimeSlot`。
+
+C 模块第七阶段已增加 `ContextExecutionCoordinator`：统一接收 B 的 `ReminderCommand`，将通知/组件/围栏操作生成的 `ExecutionActionEvent` 同时交给 B 和 D，并把环境快照变化分级为 `ContextChangedEvent`。异常降级、事件幂等和 B 暂不可达重试见 [CONTEXT-INTEGRATION.md](CONTEXT-INTEGRATION.md)。
+
 真实实现应替换 `FixedContextProvider`、`FixedTravelPlanner`、`FixedPersonalContextProvider` 与 `PlanningEngine`，调用方接口保持不变。路由、导航和依赖的公共入口仍由版本管理员统一合并。
