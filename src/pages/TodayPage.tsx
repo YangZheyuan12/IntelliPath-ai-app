@@ -13,6 +13,7 @@ import { SelfStatusCard } from '@/components/selfstatus/SelfStatusCard';
 import { DiaryList } from '@/components/diary/DiaryList';
 import { WeekSectionBoards } from '@/components/diary/WeekSectionBoards';
 import { ReminderBanner } from '@/components/reminder/ReminderBanner';
+import { ContextOverviewCard } from '@/components/context';
 import { ItemSheet } from '@/components/item/ItemSheet';
 import { useDayFestivals } from '@/hooks/useDayFestivals';
 import { buildWeekSectionBoards } from '@/services/weekViewService';
@@ -115,6 +116,8 @@ export function TodayPage() {
           <ReminderBanner />
 
           <div className="m-rise px-5 mt-2.5 space-y-4">
+            <ContextOverviewCard compact />
+
             {/* 自我状态（心情 + 身体）— 紧凑单行，点开再编辑 */}
             <SelfStatusCard date={date} />
 
