@@ -1,6 +1,8 @@
 import { create } from 'zustand';
+import type { ExecutionActionEvent } from '@/domain/contracts';
 import type { TimeSlot, TimeSlotDraft } from '@/domain/types';
-import { clock, repos } from './bootstrap';
+import { localMinuteToUnix } from '@/services/planning';
+import { clock, contextExecutionCoordinator, repos } from './bootstrap';
 import { persistence } from './bootstrap';
 import { newId } from '@/services/idService';
 import { ORDER_STEP } from '@/domain/constants';
@@ -15,6 +17,7 @@ interface TimeSlotState {
   addSlot: (draft: TimeSlotDraft) => string;
   updateSlot: (id: string, patch: Partial<TimeSlot>) => void;
   toggleDone: (id: string) => void;
+  executeAction: (id: string, action: Exclude<ExecutionActionEvent['action'], 'dismiss'>) => Promise<void>;
   removeSlot: (id: string) => void;
 }
 
@@ -107,6 +110,46 @@ export const useTimeSlotStore = create<TimeSlotState>((set, get) => {
         slot.id === id ? { ...slot, done: !slot.done, updatedAt: now } : slot,
       );
       commit(slots, [id], true);
+    },
+
+    async executeAction(id, action) {
+      const slot = get().slots.find((item) => item.id === id);
+      if (!slot) throw new Error('找不到要执行的时间段');
+      const now = clock.now();
+      const timeZone = slot.timeZone ?? 'Asia/Shanghai';
+      const result = await contextExecutionCoordinator.dispatchExecutionAction({
+        eventId: newId('execution_action'),
+        userId: slot.userId ?? 'demo-user',
+        planId: slot.planId ?? 'local-plan',
+        slotId: slot.id,
+        taskId: slot.taskId ?? slot.id,
+        planRevision: slot.sourcePlanRevision ?? 1,
+        action,
+        source: 'app',
+        plannedStartAt: localMinuteToUnix(slot.date, slot.startMin, timeZone),
+        plannedEndAt: localMinuteToUnix(slot.date, slot.endMin > slot.startMin ? slot.endMin : slot.startMin, timeZone),
+        details: action === 'complete'
+          ? { actualEndAt: now }
+          : action === 'snooze_15m'
+            ? { snoozeUntil: now + 15 * 60_000, reason: '用户在主页延后 15 分钟' }
+            : { reason: '用户请求重新安排' },
+      });
+      if (!result.ok) throw new Error(result.error.message);
+
+      if (action === 'complete') {
+        const updated = get().slots.map((item) => item.id === id
+          ? { ...item, done: true, actualEndMin: new Date(now).getHours() * 60 + new Date(now).getMinutes(), updatedAt: now }
+          : item);
+        commit(updated, [id], true);
+      } else if (action === 'snooze_15m') {
+        const duration = slot.endMin > slot.startMin ? slot.endMin - slot.startMin : 0;
+        const startMin = Math.min(1439, slot.startMin + 15);
+        const endMin = duration > 0 ? Math.min(1439, startMin + duration) : 0;
+        const updated = get().slots.map((item) => item.id === id
+          ? { ...item, startMin, endMin, updatedAt: now }
+          : item);
+        commit(updated, [id], true);
+      }
     },
 
     removeSlot(id) {

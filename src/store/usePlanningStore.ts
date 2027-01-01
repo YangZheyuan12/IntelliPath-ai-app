@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import type { ConfirmedTaskCandidate, PlanProposal, ReplanProposal } from '@/domain/contracts';
+import type { ConfirmedTaskCandidate, PlanAlternative, PlanProposal, ReplanProposal } from '@/domain/contracts';
 import type { CommittedLoopResult } from '@/services/demo';
 import { localMinuteToUnix } from '@/services/planning';
 import { planProposalFixture } from '@/domain/contracts/__fixtures__';
@@ -24,6 +24,8 @@ interface PlanningState {
   ) => Promise<PlanProposal>;
   updateDraftSlotTime: (slotId: string, startMin: number, endMin: number) => void;
   selectAlternative: (alternativeId: string) => void;
+  createReplanPreview: (reason: string) => ReplanProposal | null;
+  applyReplanAlternative: (alternativeId: string) => void;
   commitDraft: () => Promise<CommittedLoopResult>;
   clearError: () => void;
 }
@@ -97,6 +99,55 @@ export const usePlanningStore = create<PlanningState>((set, get) => ({
         recommendedAlternativeId: alternative.id,
       },
     });
+  },
+
+  createReplanPreview(reason) {
+    const proposal = get().proposal;
+    if (!proposal) return null;
+    const reasonLabel = reason.trim() || '用户主动请求重新安排';
+    const delayedSlots = proposal.slots.map((slot) => ({
+      ...structuredClone(slot),
+      startAt: slot.startAt + 15 * 60_000,
+      endAt: slot.endAt + 15 * 60_000,
+      reasons: [...slot.reasons, '变化预演：整体延后 15 分钟'],
+    }));
+    const alternatives: PlanAlternative[] = [
+      {
+        id: `${proposal.proposalId}:keep`,
+        slots: structuredClone(proposal.slots),
+        tradeOffs: [`原因：${reasonLabel}`, '保留当前安排，不改变后续节奏'],
+        score: proposal.score,
+      },
+      {
+        id: `${proposal.proposalId}:delay15`,
+        slots: delayedSlots,
+        tradeOffs: [`原因：${reasonLabel}`, '为当前变化预留 15 分钟缓冲', '可能压缩晚间休息时间'],
+        score: Math.max(0, proposal.score - 4),
+      },
+    ];
+    const preview: ReplanProposal = {
+      proposalId: `${proposal.proposalId}:replan`,
+      userId: proposal.userId,
+      basePlanId: proposal.planId,
+      basePlanRevision: proposal.revision,
+      date: proposal.date,
+      timeZone: proposal.timeZone,
+      affectedTaskIds: proposal.slots.map((slot) => slot.taskId),
+      alternatives,
+      recommendedAlternativeId: alternatives[0]?.id,
+      generatedAt: Date.now(),
+    };
+    set({ replanProposal: preview });
+    return preview;
+  },
+
+  applyReplanAlternative(alternativeId) {
+    const proposal = get().proposal;
+    const replan = get().replanProposal;
+    if (!proposal || !replan || proposal.status !== 'draft') return;
+    const alternative = replan.alternatives.find((item) => item.id === alternativeId);
+    if (!alternative) return;
+    set({ proposal: { ...proposal, slots: structuredClone(alternative.slots), score: alternative.score }, replanProposal: { ...replan, recommendedAlternativeId: alternative.id } });
   },
 
   async commitDraft() {

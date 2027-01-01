@@ -26,7 +26,7 @@ export function CurrentActionCard() {
   const navigate = useNavigate();
   const slots = useTimeSlotStore((state) => state.slots).filter((slot) => slot.deletedAt === null);
   const updateSlot = useTimeSlotStore((state) => state.updateSlot);
-  const toggleDone = useTimeSlotStore((state) => state.toggleDone);
+  const executeAction = useTimeSlotStore((state) => state.executeAction);
   const pushToast = useUiStore((state) => state.pushToast);
   const [currentMinute, setCurrentMinute] = useState(minuteNow);
 
@@ -41,11 +41,33 @@ export function CurrentActionCard() {
     updateSlot(slot.id, { actualStartMin: currentMinute });
     pushToast(`已开始：${slot.content}`);
   };
-  const complete = () => {
+  const complete = async () => {
     if (!slot) return;
-    toggleDone(slot.id);
-    updateSlot(slot.id, { actualEndMin: currentMinute });
-    pushToast('已完成，计划会保留这次实际用时');
+    try {
+      await executeAction(slot.id, 'complete');
+      pushToast('已完成，执行记录已保存');
+    } catch (error) {
+      pushToast(error instanceof Error ? error.message : '完成记录失败', 'error');
+    }
+  };
+  const snooze = async () => {
+    if (!slot) return;
+    try {
+      await executeAction(slot.id, 'snooze_15m');
+      pushToast('已延后 15 分钟，后续安排会保留');
+    } catch (error) {
+      pushToast(error instanceof Error ? error.message : '延后失败', 'error');
+    }
+  };
+  const replan = async () => {
+    if (!slot) return;
+    try {
+      await executeAction(slot.id, 'replan');
+      pushToast('已记录重新安排请求');
+      navigate('/planning/change-preview');
+    } catch (error) {
+      pushToast(error instanceof Error ? error.message : '重新安排失败', 'error');
+    }
   };
 
   return (
@@ -58,7 +80,7 @@ export function CurrentActionCard() {
         <>
           <div className="mt-2 flex items-start justify-between gap-3"><div><h2 className="text-lead font-semibold text-ink">{slot.content}</h2><p className="mt-1 text-body text-ink-muted">{timeLabel(slot.startMin)} — {timeLabel(slot.endMin)}{slot.locationLabel ? ` · ${slot.locationLabel}` : ''}</p></div><span className="rounded-pill bg-surface px-2 py-1 text-caption text-ink-muted">{slot.actualStartMin !== null ? '进行中' : '待开始'}</span></div>
           {slot.planningReasons?.length ? <p className="mt-2 text-caption leading-5 text-ink-muted">{slot.planningReasons[0]}</p> : null}
-          <div className="mt-3 flex gap-2"><button type="button" className="press flex-1 rounded-card border border-line bg-surface py-2.5 text-body font-medium text-ink" onClick={start}><Icon name="sun" size={15} />开始执行</button><button type="button" className="press flex-1 rounded-card bg-accent py-2.5 text-body font-medium text-accent-fg" onClick={complete}><Icon name="check" size={15} />完成</button><button type="button" aria-label="调整安排" className="press flex h-10 w-10 items-center justify-center rounded-card border border-line bg-surface text-ink-muted" onClick={() => navigate('/planning')}><Icon name="clock" size={17} /></button></div>
+          <div className="mt-3 grid grid-cols-2 gap-2"><button type="button" className="press rounded-card border border-line bg-surface py-2.5 text-body font-medium text-ink" onClick={start}><Icon name="sun" size={15} />开始执行</button><button type="button" className="press rounded-card bg-accent py-2.5 text-body font-medium text-accent-fg" onClick={() => void complete()}><Icon name="check" size={15} />完成</button><button type="button" className="press rounded-card border border-line bg-surface py-2.5 text-body font-medium text-ink" onClick={() => void snooze()}>延后 15 分钟</button><button type="button" className="press rounded-card border border-line bg-surface py-2.5 text-body font-medium text-ink" onClick={() => void replan()}>重新安排</button></div>
         </>
       ) : (
         <div className="mt-2 flex items-center justify-between gap-3"><p className="text-body text-ink-muted">今天还没有未完成的时间段，去计划里安排下一步。</p><button type="button" className="press rounded-pill bg-accent px-3 py-2 text-caption font-medium text-accent-fg" onClick={() => navigate('/planning')}>去安排</button></div>

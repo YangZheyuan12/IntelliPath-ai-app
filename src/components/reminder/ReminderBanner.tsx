@@ -22,6 +22,8 @@ export function ReminderBanner() {
   const nowMin = useNowMin();
   const dismissedKey = useUiStore((s) => s.dismissedReminder);
   const dismissReminder = useUiStore((s) => s.dismissReminder);
+  const executeAction = useTimeSlotStore((s) => s.executeAction);
+  const pushToast = useUiStore((s) => s.pushToast);
 
   // 只有正在看「今天」才提醒
   if (date !== todayKey()) return null;
@@ -33,6 +35,18 @@ export function ReminderBanner() {
   const bannerKey = `${date}|${due.map((slot) => slot.id).sort().join(',')}`;
   if (dismissedKey === bannerKey) return null;
 
+  const primary = due[0];
+  const runAction = async (action: 'complete' | 'snooze_15m') => {
+    if (!primary) return;
+    try {
+      await executeAction(primary.id, action);
+      dismissReminder(bannerKey);
+      pushToast(action === 'complete' ? '已从提醒中完成任务' : '已从提醒中延后 15 分钟');
+    } catch (error) {
+      pushToast(error instanceof Error ? error.message : '提醒操作失败', 'error');
+    }
+  };
+
   return (
     <div className="m-rise px-5 mt-2.5">
       {/*
@@ -40,7 +54,7 @@ export function ReminderBanner() {
         无限脉冲会变成骚扰：用户每天都打开这个页面，被动接受一个永远在闪的横幅。
       */}
       <div
-        className="flex items-center gap-2 rounded-sm bg-star/10 px-3 py-2.5"
+        className="flex flex-wrap items-center gap-2 rounded-sm bg-star/10 px-3 py-2.5"
         style={{ animation: 'm-breathe 900ms var(--m-ease-in-out) 2' }}
       >
         <div className="flex-1 min-w-0 text-body leading-6 text-star truncate">
@@ -50,6 +64,10 @@ export function ReminderBanner() {
             .map((slot) => `${formatTimeRange(slot.startMin, slot.endMin)} ${slot.content}`.trim())
             .join('；')}
           {due.length > 3 ? ` 等 ${due.length} 条` : ''}
+        </div>
+        <div className="flex shrink-0 items-center gap-1.5">
+          <button type="button" onClick={() => void runAction('complete')} className="press rounded-pill bg-star/15 px-2 py-1 text-caption font-medium text-star">完成</button>
+          <button type="button" onClick={() => void runAction('snooze_15m')} className="press rounded-pill bg-surface/70 px-2 py-1 text-caption font-medium text-ink-muted">延后</button>
         </div>
         <button
           type="button"
