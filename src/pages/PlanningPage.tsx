@@ -5,6 +5,7 @@ import { Icon } from '@/components/ui/Icon';
 import { Sheet } from '@/components/ui/Sheet';
 import { usePlanningStore } from '@/store/usePlanningStore';
 import { useUiStore } from '@/store/useUiStore';
+import { useDayStore } from '@/store/useDayStore';
 import type { PlanProposal, PlannedTaskSlot } from '@/domain/contracts';
 
 type ViewMode = 'canvas' | 'week' | 'calendar';
@@ -67,6 +68,13 @@ export function PlanningPage() {
   const navigate = useNavigate();
   const proposal = usePlanningStore((state) => state.proposal);
   const loadFixture = usePlanningStore((state) => state.loadFixture);
+  const plannedCandidate = usePlanningStore((state) => state.plannedCandidate);
+  const planningLoading = usePlanningStore((state) => state.loading);
+  const planningError = usePlanningStore((state) => state.error);
+  const generateFromCandidate = usePlanningStore((state) => state.generateFromCandidate);
+  const updateDraftSlotTime = usePlanningStore((state) => state.updateDraftSlotTime);
+  const commitDraft = usePlanningStore((state) => state.commitDraft);
+  const today = useDayStore((state) => state.date);
   const pushToast = useUiStore((state) => state.pushToast);
   const [mode, setMode] = useState<ViewMode>('canvas');
   const [nodes, setNodes] = useState<CanvasNode[]>([]);
@@ -87,12 +95,16 @@ export function PlanningPage() {
   const hasConflict = Boolean(proposal?.violations.some((violation) => violation.blocking));
 
   const moveNode = (id: string, delta: number) => {
-    setNodes((current) => current.map((node) => {
-      if (node.id !== id || node.kind !== 'task') return node;
-      const duration = node.endMin - node.startMin;
-      const startMin = Math.max(DAY_START, Math.min(DAY_END - duration, node.startMin + delta));
-      return { ...node, startMin, endMin: startMin + duration };
+    const node = nodes.find((item) => item.id === id);
+    if (!node || node.kind !== 'task') return;
+    const duration = node.endMin - node.startMin;
+    const startMin = Math.max(DAY_START, Math.min(DAY_END - duration, node.startMin + delta));
+    const endMin = startMin + duration;
+    setNodes((current) => current.map((item) => {
+      if (item.id !== id || item.kind !== 'task') return item;
+      return { ...item, startMin, endMin };
     }));
+    updateDraftSlotTime(id, startMin, endMin);
   };
 
   const handleDrop = (event: React.DragEvent<HTMLDivElement>) => {
@@ -106,16 +118,35 @@ export function PlanningPage() {
     const duration = node.endMin - node.startMin;
     const startMin = Math.max(DAY_START, Math.min(DAY_END - duration, snappedMinute));
     setNodes((current) => current.map((item) => item.id === id ? { ...item, startMin, endMin: startMin + duration } : item));
+    updateDraftSlotTime(id, startMin, startMin + duration);
     setDraggingId(null);
     pushToast(`已吸附到 ${formatMinute(startMin)}，确认计划后生效`);
   };
 
-  const runAiPlan = () => {
+  const runAiPlan = async () => {
+    if (!plannedCandidate) {
+      pushToast('请先在任务页确认一项任务', 'error');
+      navigate('/tasks');
+      return;
+    }
     setAiBusy(true);
-    window.setTimeout(() => {
+    try {
+      await generateFromCandidate(plannedCandidate, proposal?.date ?? today);
+      pushToast('AI 已按地点、电脑资源和你的精力时段重新排版');
+    } catch (error) {
+      pushToast(error instanceof Error ? error.message : '生成计划失败', 'error');
+    } finally {
       setAiBusy(false);
-      pushToast('AI 已按地点、电脑资源和你的精力时段给出一版计划');
-    }, 500);
+    }
+  };
+
+  const savePlan = async () => {
+    try {
+      await commitDraft();
+      pushToast('计划已确认，时间段和提醒已保存');
+    } catch (error) {
+      pushToast(error instanceof Error ? error.message : '保存计划失败', 'error');
+    }
   };
 
   return (
@@ -144,9 +175,10 @@ export function PlanningPage() {
               <h2 className="mt-1 text-lead font-semibold text-ink">先看关系，再决定是否确认</h2>
               <p className="mt-1 text-caption leading-5 text-ink-muted">已考虑固定课程、地点移动、电脑资源和你的专注时段。</p>
             </div>
-            <button type="button" className="press flex min-h-tap items-center gap-1 rounded-pill bg-accent px-3 text-caption font-medium text-accent-fg" onClick={runAiPlan} disabled={aiBusy}><Icon name="sparkle" size={15} />{aiBusy ? '生成中…' : '让 AI 排一版'}</button>
+            <button type="button" className="press flex min-h-tap items-center gap-1 rounded-pill bg-accent px-3 text-caption font-medium text-accent-fg" onClick={() => void runAiPlan()} disabled={aiBusy || planningLoading}><Icon name="sparkle" size={15} />{aiBusy || planningLoading ? '生成中…' : plannedCandidate ? '重新排一版' : '让 AI 排一版'}</button>
           </div>
           {hasConflict && <div className="mt-3 rounded-card bg-heart-soft px-3 py-2 text-caption text-heart">有阻塞冲突，点击冲突卡查看原因</div>}
+          {planningError && <div className="mt-3 rounded-card bg-heart-soft px-3 py-2 text-caption text-heart">{planningError}</div>}
         </section>
 
         {mode !== 'canvas' ? (
@@ -193,7 +225,7 @@ export function PlanningPage() {
 
         <div className="grid grid-cols-2 gap-2">
           <button type="button" className="press rounded-card border border-line bg-surface py-3 text-body font-medium text-ink" onClick={() => navigate('/planning/travel')}>协定出行</button>
-          <button type="button" className="press rounded-card bg-accent py-3 text-body font-medium text-accent-fg" onClick={() => pushToast('计划草案已暂存，确认后才会通知你')}>确认计划</button>
+          <button type="button" className="press rounded-card bg-accent py-3 text-body font-medium text-accent-fg disabled:opacity-50" onClick={() => void savePlan()} disabled={planningLoading || proposal?.status === 'confirmed'}>{proposal?.status === 'confirmed' ? '计划已确认' : planningLoading ? '保存中…' : '确认计划'}</button>
         </div>
       </main>
 

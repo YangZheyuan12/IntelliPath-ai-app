@@ -97,6 +97,24 @@ export class ShortestLoopService {
     userId: string;
   }): Promise<PlannedLoopResult> {
     const candidate = await this.deps.intake.approve(input.candidateId);
+    return this.planConfirmedCandidate(candidate, input);
+  }
+
+  /**
+   * 对已经由用户确认的候选任务生成排程草案。
+   *
+   * 收件箱和计划页分开时，A 会先完成确认，B 再接收 confirmed candidate。
+   * 这个入口避免重复 approve，同时继续复用最短闭环的上下文、个人状态和既有时间段读取。
+   */
+  async planConfirmedCandidate(
+    candidate: ConfirmedTaskCandidate,
+    input: {
+      date: LocalDate;
+      timeZone: IanaTimeZone;
+      userId: string;
+    },
+  ): Promise<PlannedLoopResult> {
+    if (candidate.reviewStatus !== 'confirmed') throw new DomainError('排程只接受已确认的任务');
     if (candidate.userId !== input.userId) throw new DomainError('任务不属于当前用户');
     const correlationId = this.deps.newId('flow');
     const planningMeta = this.deps.createMeta('B', correlationId);

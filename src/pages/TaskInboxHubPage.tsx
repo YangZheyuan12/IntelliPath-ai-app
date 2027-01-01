@@ -6,6 +6,7 @@ import { Icon } from '@/components/ui/Icon';
 import { Sheet, SheetActionButton } from '@/components/ui/Sheet';
 import { useDayStore } from '@/store/useDayStore';
 import { useIntakeStore } from '@/store/useIntakeStore';
+import { usePlanningStore } from '@/store/usePlanningStore';
 import { useTaskStore } from '@/store/useTaskStore';
 import { useUiStore } from '@/store/useUiStore';
 
@@ -29,11 +30,14 @@ export function TaskInboxHubPage() {
   const navigate = useNavigate();
   const date = useDayStore((state) => state.date);
   const { candidates, loading, error, loadPending, confirm, ignore } = useIntakeStore();
+  const discoverFromText = useIntakeStore((state) => state.discoverFromText);
+  const generateFromCandidate = usePlanningStore((state) => state.generateFromCandidate);
   const addTask = useTaskStore((state) => state.add);
   const pushToast = useUiStore((state) => state.pushToast);
   const [tab, setTab] = useState<InboxTab>('pending');
   const [manualOpen, setManualOpen] = useState(false);
   const [manualText, setManualText] = useState('');
+  const [manualMode, setManualMode] = useState<'task' | 'discover'>('task');
   const [confirmedTitles, setConfirmedTitles] = useState<string[]>([]);
 
   useEffect(() => {
@@ -47,19 +51,47 @@ export function TaskInboxHubPage() {
   }, [pendingCount]);
 
   const handleConfirm = async (id: string) => {
-    const candidate = candidates.find((item) => item.id === id);
-    await confirm(id);
-    if (candidate) setConfirmedTitles((current) => [candidate.title, ...current]);
-    pushToast('已确认，稍后会进入计划候选');
+    try {
+      const candidate = await confirm(id);
+      setConfirmedTitles((current) => [candidate.title, ...current]);
+      await generateFromCandidate(candidate, date);
+      pushToast('已确认并生成排程草案');
+      navigate('/planning');
+    } catch (error) {
+      pushToast(error instanceof Error ? error.message : '确认或排程失败', 'error');
+    }
   };
 
-  const handleManualAdd = () => {
+  const handleManualAdd = async () => {
     const content = manualText.trim();
     if (!content) return;
-    addTask(date, content);
-    setManualText('');
-    setManualOpen(false);
-    pushToast('已加入今日任务');
+    try {
+      if (manualMode === 'discover') {
+        await discoverFromText(content);
+        pushToast('已识别，等你确认后才会进入排程');
+      } else {
+        addTask(date, content);
+        pushToast('已加入今日任务');
+      }
+      setManualText('');
+      setManualOpen(false);
+    } catch (error) {
+      pushToast(error instanceof Error ? error.message : '处理失败', 'error');
+    }
+  };
+
+  const openDiscover = () => {
+    setManualMode('discover');
+    setManualOpen(true);
+  };
+
+  const loadDemoCandidate = async () => {
+    try {
+      await discoverFromText('周五前在图书馆完成小组报告，需要电脑和网络。');
+      pushToast('已生成一条演示识别结果');
+    } catch (error) {
+      pushToast(error instanceof Error ? error.message : '生成演示事项失败', 'error');
+    }
   };
 
   return (
@@ -84,7 +116,7 @@ export function TaskInboxHubPage() {
           <button
             type="button"
             className="press flex min-h-[82px] flex-col items-start justify-between rounded-card border border-line bg-surface p-3 text-left"
-            onClick={() => pushToast('已打开截图识别入口')}
+            onClick={openDiscover}
           >
             <Icon name="sparkle" size={20} className="text-accent" />
             <span className="text-body font-medium text-ink">粘贴文字 / 截图识别</span>
@@ -92,7 +124,7 @@ export function TaskInboxHubPage() {
           <button
             type="button"
             className="press flex min-h-[82px] flex-col items-start justify-between rounded-card border border-line bg-surface p-3 text-left"
-            onClick={() => pushToast('分享入口已准备好')}
+            onClick={openDiscover}
           >
             <Icon name="send" size={20} className="text-accent" />
             <span className="text-body font-medium text-ink">从其他应用分享</span>
@@ -143,12 +175,14 @@ export function TaskInboxHubPage() {
               <div className="rounded-card border border-dashed border-line bg-surface p-5 text-center">
                 <p className="text-lead font-medium text-ink">收件箱很干净</p>
                 <p className="mt-1 text-body text-ink-muted">你可以粘贴一段文字，让 AI 帮你提取事项。</p>
+                <button type="button" className="press mt-4 rounded-pill bg-accent-soft px-4 py-2 text-body font-medium text-accent" onClick={() => void loadDemoCandidate()}>生成演示识别结果</button>
               </div>
             )}
             {candidates.map((candidate) => (
               <article key={candidate.id} className="rounded-card border border-line bg-surface p-3">
                 <TaskCandidateCard
                   candidate={candidate}
+                  confirmText="确认并排程"
                   onConfirm={() => void handleConfirm(candidate.id)}
                   onIgnore={() => void ignore(candidate.id)}
                 />
@@ -200,11 +234,11 @@ export function TaskInboxHubPage() {
         )}
       </main>
 
-      <Sheet open={manualOpen} onClose={() => setManualOpen(false)} title="添加任务" action={<SheetActionButton onClick={handleManualAdd}>加入今日</SheetActionButton>}>
+      <Sheet open={manualOpen} onClose={() => setManualOpen(false)} title={manualMode === 'discover' ? '识别一段文字' : '添加任务'} action={<SheetActionButton onClick={() => void handleManualAdd()}>{manualMode === 'discover' ? '开始识别' : '加入今日'}</SheetActionButton>}>
         <div className="space-y-3 pt-4">
-          <label className="text-caption font-medium text-ink-muted" htmlFor="manual-task">你想记下什么？</label>
-          <textarea id="manual-task" autoFocus value={manualText} onChange={(event) => setManualText(event.target.value)} placeholder="例如：周五前提交实验报告" className="min-h-[120px] w-full resize-none rounded-card border border-line bg-surface-sunken p-3 text-body text-ink outline-none focus:border-accent" />
-          <p className="text-caption leading-5 text-ink-faint">先进入任务清单，稍后可以在计划画布中拖到合适的时间。</p>
+          <label className="text-caption font-medium text-ink-muted" htmlFor="manual-task">{manualMode === 'discover' ? '把聊天、通知或备忘录中的文字粘贴进来' : '你想记下什么？'}</label>
+          <textarea id="manual-task" autoFocus value={manualText} onChange={(event) => setManualText(event.target.value)} placeholder={manualMode === 'discover' ? '例如：周五前在图书馆完成小组报告，需要电脑和网络。' : '例如：周五前提交实验报告'} className="min-h-[120px] w-full resize-none rounded-card border border-line bg-surface-sunken p-3 text-body text-ink outline-none focus:border-accent" />
+          <p className="text-caption leading-5 text-ink-faint">{manualMode === 'discover' ? '识别结果会先进入待过目列表，确认后才会生成排程。' : '先进入任务清单，稍后可以在计划画布中拖到合适的时间。'}</p>
         </div>
       </Sheet>
     </div>

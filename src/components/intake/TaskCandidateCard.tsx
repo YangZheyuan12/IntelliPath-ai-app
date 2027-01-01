@@ -4,9 +4,10 @@ interface Props {
   candidate: TaskCandidate;
   onConfirm?: () => void;
   onIgnore?: () => void;
+  confirmText?: string;
 }
 
-export function TaskCandidateCard({ candidate, onConfirm, onIgnore }: Props) {
+export function TaskCandidateCard({ candidate, onConfirm, onIgnore, confirmText = '确认任务' }: Props) {
   return (
     <article className="rounded-card border border-line bg-surface p-4">
       <div className="flex items-start justify-between gap-3">
@@ -24,7 +25,7 @@ export function TaskCandidateCard({ candidate, onConfirm, onIgnore }: Props) {
       {candidate.reviewStatus === 'pending' && (onConfirm || onIgnore) && (
         <div className="mt-4 flex gap-2">
           {onIgnore && <button type="button" className="press flex-1 rounded-card border border-line py-2 text-body text-ink-soft" onClick={onIgnore}>忽略</button>}
-          {onConfirm && <button type="button" className="press flex-1 rounded-card bg-accent py-2 text-body text-accent-fg" onClick={onConfirm}>确认任务</button>}
+          {onConfirm && <button type="button" className="press flex-1 rounded-card bg-accent py-2 text-body text-accent-fg" onClick={onConfirm}>{confirmText}</button>}
         </div>
       )}
     </article>

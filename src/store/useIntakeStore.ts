@@ -1,7 +1,7 @@
 import { create } from 'zustand';
-import type { TaskCandidate } from '@/domain/contracts';
+import type { ConfirmedTaskCandidate, TaskCandidate } from '@/domain/contracts';
 import { IntakeService } from '@/services/intake';
-import { clock, repos } from './bootstrap';
+import { clock, repos, shortestLoopService } from './bootstrap';
 
 const intakeService = new IntakeService(repos.taskCandidates, clock);
 
@@ -10,8 +10,9 @@ interface IntakeState {
   loading: boolean;
   error: string | null;
   loadPending: () => Promise<void>;
-  confirm: (id: string) => Promise<void>;
+  confirm: (id: string) => Promise<ConfirmedTaskCandidate>;
   ignore: (id: string) => Promise<void>;
+  discoverFromText: (text: string) => Promise<TaskCandidate>;
 }
 
 export const useIntakeStore = create<IntakeState>((set) => ({
@@ -27,11 +28,17 @@ export const useIntakeStore = create<IntakeState>((set) => ({
     }
   },
   async confirm(id) {
-    await intakeService.approve(id);
+    const confirmed = await intakeService.approve(id);
     set((state) => ({ candidates: state.candidates.filter((item) => item.id !== id) }));
+    return confirmed;
   },
   async ignore(id) {
     await intakeService.ignore(id);
     set((state) => ({ candidates: state.candidates.filter((item) => item.id !== id) }));
+  },
+  async discoverFromText(text) {
+    const candidate = await shortestLoopService.discoverFromText(text, 'demo-user');
+    set((state) => ({ candidates: [candidate, ...state.candidates] }));
+    return candidate;
   },
 }));
