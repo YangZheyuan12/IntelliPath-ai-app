@@ -11,7 +11,7 @@ import {
 } from '@/domain/contracts';
 import { DomainError } from '@/domain/errors';
 import type { Clock } from '@/services/clock';
-import { unixToLocalMinute } from './timeConversion';
+import { unixToLocalMinute, localMinuteToUnix } from './timeConversion';
 
 export interface PlanCommitResult {
   event: PlanCommittedEvent;
@@ -39,6 +39,21 @@ export class PlanCommitService {
     assertContractValid(validatePlanCommit(command, proposal));
 
     const existing = await this.repository.listByDate(proposal.date);
+    const dayStart = localMinuteToUnix(proposal.date, 0, proposal.timeZone);
+    const dayEnd = dayStart + 86_400_000;
+    const occupied = existing.filter((slot) => !slot.deletedAt).map((slot) => ({
+      startAt: localMinuteToUnix(slot.date, slot.startMin, slot.timeZone ?? proposal.timeZone),
+      endAt: localMinuteToUnix(slot.date, slot.endMin > slot.startMin ? slot.endMin : slot.startMin + 30, slot.timeZone ?? proposal.timeZone),
+    }));
+    for (const slot of proposal.slots) {
+      if (!Number.isFinite(slot.startAt) || !Number.isFinite(slot.endAt) || slot.startAt < dayStart || slot.endAt > dayEnd || slot.endAt <= slot.startAt) {
+        throw new DomainError('时间段无效或跨出当前日期，请重新调整');
+      }
+      if (occupied.some((range) => slot.startAt < range.endAt && slot.endAt > range.startAt)) {
+        throw new DomainError('方案与现有日程或其他事项冲突，请重新排程');
+      }
+      occupied.push({ startAt: slot.startAt, endAt: slot.endAt });
+    }
     const maxOrder = existing.reduce((max, slot) => Math.max(max, slot.order), 0);
     const now = this.clock.now();
     const timeSlots: TimeSlot[] = proposal.slots.map((slot, index) => timeSlotAdapter({

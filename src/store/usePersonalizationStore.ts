@@ -78,11 +78,15 @@ export const usePersonalizationStore = create<PersonalizationState>((set, get) =
   },
 
   async loadFixture() {
+    if (get().context) return;
     const [storedContext, storedInsights] = await Promise.all([
       repos.settings.get<PersonalContext | null>(CONTEXT_KEY, null),
       repos.settings.get<RhythmInsight[]>(INSIGHTS_KEY, []),
     ]);
-    const context = storedContext?.userId ? storedContext : structuredClone(personalContextFixture);
+    if (get().context) return;
+    const context = storedContext?.userId ? storedContext : { ...structuredClone(personalContextFixture), currentHealth: undefined, validUntil: Date.now() + 86_400_000 };
+    // 旧版页面沿用契约样例的 user-demo，任务入口使用 demo-user。
+    if (context.userId === 'user-demo') context.userId = 'demo-user';
     const insights = Array.isArray(storedInsights) ? storedInsights : [];
     set({ context, insights });
     syncPlanningContext(context);
@@ -122,10 +126,18 @@ export const usePersonalizationStore = create<PersonalizationState>((set, get) =
   },
 
   async generateInsights() {
+    await get().loadFixture();
     const records = await repos.executionRecords.listRecent(100);
-    const generated = await rhythmInsightEngine.generate(records);
-    set({ insights: generated });
-    persistInsights(generated);
+    const generated = await rhythmInsightEngine.generate(records.filter((record) => record.userId === get().context?.userId));
+    const previous = get().insights;
+    const merged = generated.map((insight) => {
+      const saved = previous.find((item) => item.id === insight.id)
+        ?? previous.find((item) => item.id.startsWith('insight') && item.insightType === insight.insightType && item.status !== 'proposed');
+      return saved ? { ...insight, status: saved.status } : insight;
+    });
+    const next = [...merged, ...previous.filter((item) => item.status !== 'proposed' && !merged.some((current) => current.id === item.id))];
+    set({ insights: next });
+    persistInsights(next);
     return generated.length;
   },
 

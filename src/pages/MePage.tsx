@@ -23,7 +23,7 @@ import type { AiProviderConfig } from '@/domain/types';
 import { formatShortDate, toDateKey } from '@/utils/date';
 import { usePersonalizationStore, type HealthDraft, type RhythmStrategy } from '@/store/usePersonalizationStore';
 
-/** 我的（P1，当前为占位 + 版本信息） */
+/** 个人节奏、摘要与应用设置。 */
 export function MePage() {
   const navigate = useNavigate();
   const w = useTimelineWindowStore((s) => s.settings);
@@ -45,6 +45,8 @@ export function MePage() {
   const [healthLevel, setHealthLevel] = useState<HealthDraft['level']>('normal');
   const [sleepQuality, setSleepQuality] = useState<NonNullable<HealthDraft['sleepQuality']>>('fair');
   const [fatigueRisk, setFatigueRisk] = useState<HealthDraft['fatigueRisk']>('medium');
+  const currentHealth = personalContext?.currentHealth;
+  const healthAvailable = !!currentHealth && currentHealth.expiresAt > Date.now();
 
   useEffect(() => {
     if (!personalContext) void loadPersonalContext();
@@ -90,16 +92,16 @@ export function MePage() {
         </section>
 
         <section className="rounded-card border border-line bg-surface p-4">
-          <div className="flex items-center justify-between"><div className="flex items-center gap-2"><Icon name="heart" size={18} className="text-heart" /><h2 className="text-lead font-semibold text-ink">今日身体状态</h2></div><span className="rounded-pill bg-accent-soft px-2 py-1 text-caption text-accent">{personalContext?.currentHealth?.level === 'good' ? '状态良好' : '正常'}</span></div>
-          <p className="mt-2 text-body text-ink-soft">{personalContext?.currentHealth?.explanation?.[0] ?? '连接手表后，AI 会把睡眠、心率和疲劳风险纳入安排。'}</p>
-          <div className="mt-3 flex items-center justify-between text-caption text-ink-muted"><span>疲劳风险：{personalContext?.currentHealth?.fatigueRisk === 'high' ? '高' : personalContext?.currentHealth?.fatigueRisk === 'medium' ? '中' : '低'}</span><button type="button" className="press font-medium text-accent" onClick={() => setHealthOpen(true)}>更新健康摘要</button></div>
+          <div className="flex items-center justify-between"><div className="flex items-center gap-2"><Icon name="heart" size={18} className="text-heart" /><h2 className="text-lead font-semibold text-ink">今日身体状态</h2></div><span className="rounded-pill bg-accent-soft px-2 py-1 text-caption text-accent">{!healthAvailable ? '待更新' : currentHealth?.level === 'good' ? '状态良好' : currentHealth?.level === 'low' ? '状态偏低' : '正常'}</span></div>
+          <p className="mt-2 text-body text-ink-soft">{healthAvailable ? currentHealth?.explanation[0] : '暂无有效摘要，可手动更新；手表尚未接入。'}</p>
+          <div className="mt-3 flex items-center justify-between text-caption text-ink-muted"><span>疲劳风险：{!healthAvailable ? '未知' : currentHealth?.fatigueRisk === 'high' ? '高' : currentHealth?.fatigueRisk === 'medium' ? '中' : '低'}</span><button type="button" className="press font-medium text-accent" onClick={() => setHealthOpen(true)}>更新健康摘要</button></div>
         </section>
 
         <section className="rounded-card border border-line bg-surface p-4">
           <div className="flex items-center justify-between"><div><p className="text-caption font-medium text-accent">AI 学到的节奏</p><h2 className="mt-1 text-lead font-semibold text-ink">给你一个可接受的建议</h2></div><Icon name="bulb" size={19} className="text-accent" /></div>
           <p className="mt-2 text-body leading-6 text-ink-soft">{insights[0]?.conclusion ?? '完成几次任务后，我会根据实际用时和暂停习惯，建议更合适的专注时段。'}</p>
           <div className="mt-3 flex gap-2">
-            <button type="button" className="press rounded-pill bg-accent-soft px-3 py-2 text-caption font-medium text-accent" onClick={() => void generateInsights().then((count) => pushToast(count > 0 ? `生成了 ${count} 条待确认建议` : '还需要至少 3 条同类执行记录'))}>生成复盘建议</button>
+            <button type="button" className="press rounded-pill bg-accent-soft px-3 py-2 text-caption font-medium text-accent" onClick={() => void generateInsights().then((count) => pushToast(count > 0 ? `已更新 ${count} 条建议，保留已有决定` : '证据不足：用时分析需要实际开始与结束记录')).catch(() => pushToast('读取执行记录失败，请重试', 'error'))}>生成复盘建议</button>
             <button type="button" className="press rounded-pill border border-line px-3 py-2 text-caption font-medium text-ink-muted" onClick={() => navigate('/insights')}>查看成长复盘</button>
           </div>
           <p className="mt-2 text-caption text-ink-faint">只使用你授权的任务与健康摘要；建议必须由你确认，不会自动修改计划。</p>

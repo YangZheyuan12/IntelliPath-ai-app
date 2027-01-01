@@ -43,6 +43,8 @@ export class DemoPersonalContextProvider implements PersonalContextProvider {
       data: {
         ...structuredClone(current),
         userId: query.userId,
+        validUntil: query.meta.producedAt + 86_400_000,
+        currentHealth: current.currentHealth && current.currentHealth.expiresAt > query.meta.producedAt ? structuredClone(current.currentHealth) : undefined,
       },
       meta: query.meta,
     };

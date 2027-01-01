@@ -5,6 +5,7 @@ import { localMinuteToUnix } from '@/services/planning';
 import { planProposalFixture } from '@/domain/contracts/__fixtures__';
 import { shortestLoopService } from './bootstrap';
 import { useTimeSlotStore } from './useTimeSlotStore';
+import { usePersonalizationStore } from './usePersonalizationStore';
 
 interface PlanningState {
   proposal: PlanProposal | null;
@@ -58,6 +59,7 @@ export const usePlanningStore = create<PlanningState>((set, get) => ({
   async generateFromCandidate(candidate, date, timeZone = 'Asia/Shanghai') {
     set({ loading: true, error: null, plannedCandidate: candidate, plannedTaskId: null, lastCommit: null });
     try {
+      await usePersonalizationStore.getState().loadFixture();
       const planned = await shortestLoopService.planConfirmedCandidate(candidate, {
         date,
         timeZone,

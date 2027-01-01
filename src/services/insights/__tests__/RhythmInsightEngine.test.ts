@@ -3,7 +3,7 @@ import type { ExecutionRecord } from '@/domain/contracts';
 import { RhythmInsightEngine } from '../RhythmInsightEngine';
 
 function record(index: number, action: ExecutionRecord['action'] = 'complete'): ExecutionRecord {
-  const plannedStartAt = 1_800_000_000_000 + index * 3_600_000;
+  const plannedStartAt = 1_800_000_000_000 + index * 86_400_000;
   return {
     id: `execution-${index}`,
     userId: 'user-demo',
@@ -15,6 +15,7 @@ function record(index: number, action: ExecutionRecord['action'] = 'complete'): 
     plannedStartAt,
     plannedEndAt: plannedStartAt + 30 * 60_000,
     actualActionAt: plannedStartAt + 35 * 60_000,
+    actualStartAt: plannedStartAt,
     actualEndAt: action === 'complete' ? plannedStartAt + 35 * 60_000 : undefined,
     action,
     source: 'app',
@@ -37,5 +38,17 @@ describe('RhythmInsightEngine', () => {
 
   it('证据不足时保持空结果，不制造洞察', async () => {
     expect(await new RhythmInsightEngine().generate([record(1), record(2)])).toEqual([]);
+  });
+
+  it('缺少真实开始时间时不能推断实际用时', async () => {
+    const rows = [record(1), record(2), record(3)].map((row) => ({ ...row, actualStartAt: undefined }));
+    expect(await new RhythmInsightEngine().generate(rows)).toEqual([]);
+  });
+
+  it('重放同一事件不能凑足证据，重复分析的标识稳定', async () => {
+    const engine = new RhythmInsightEngine();
+    expect(await engine.generate([record(1), record(1), record(1)])).toEqual([]);
+    const rows = [record(1), record(2), record(3)];
+    expect((await engine.generate(rows)).map((item) => item.id)).toEqual((await engine.generate(rows)).map((item) => item.id));
   });
 });

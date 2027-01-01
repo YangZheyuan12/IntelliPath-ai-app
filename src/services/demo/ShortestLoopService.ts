@@ -176,6 +176,12 @@ export class ShortestLoopService {
     planned: PlannedLoopResult,
     _timeZone: IanaTimeZone,
   ): Promise<CommittedLoopResult> {
+    for (const slot of planned.proposal.slots.filter((item) => item.taskId === planned.taskId)) {
+      const allowedTime = planned.candidate.timeWindow;
+      if (slot.startAt < (allowedTime.earliestStart ?? -Infinity) || slot.endAt > (allowedTime.latestEnd ?? Infinity)) {
+        throw new DomainError('调整后的时间超出任务允许时段，请重新排程');
+      }
+    }
     const commitMeta: CommandMeta = {
       ...this.deps.createMeta('B'),
       idempotencyKey: `commit-plan:${planned.proposal.planId}:${planned.proposal.revision}`,

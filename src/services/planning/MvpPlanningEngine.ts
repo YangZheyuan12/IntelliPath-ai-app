@@ -50,6 +50,8 @@ export class MvpPlanningEngine implements PlanningEngine {
     const dayStart = localMinuteToUnix(request.date, 0, request.timeZone);
     const dayEnd = dayStart + 24 * 60 * 60_000;
     const focusStart = request.personalContext.preferredFocusWindows[0]?.startMin ?? 8 * 60;
+    const health = request.personalContext.currentHealth;
+    const recoveryBuffer = health && health.expiresAt > request.meta.producedAt && (health.fatigueRisk === 'high' || health.level === 'low') ? 15 * 60_000 : 0;
     const busy: BusyRange[] = [
       ...request.existingSlots.map((slot) => ({
         startAt: slot.startAt,
@@ -123,11 +125,11 @@ export class MvpPlanningEngine implements PlanningEngine {
         endAt: cursor + durationMs,
         location: task.location,
         score: 80 + task.importance + task.urgency,
-        reasons: ['避开现有时间段和休息时段', '满足当前资源与网络条件'],
+        reasons: ['避开现有时间段和休息时段', '满足当前资源与网络条件', ...(recoveryBuffer ? ['根据当前状态，任务之间预留 15 分钟恢复时间'] : [])],
         warnings: [],
       };
       slots.push(slot);
-      busy.push({ startAt: slot.startAt, endAt: slot.endAt });
+      busy.push({ startAt: slot.startAt, endAt: slot.endAt + recoveryBuffer });
       busy.sort((a, b) => a.startAt - b.startAt);
     }
 
@@ -148,8 +150,11 @@ export class MvpPlanningEngine implements PlanningEngine {
       endAt: slot.endAt + 30 * 60_000,
       reasons: [...slot.reasons, '整体后移 30 分钟，保留缓冲时间'],
     }));
-    const shiftedValid = shiftedSlots.length > 0 && shiftedSlots.every((slot) =>
-      slot.endAt <= dayEnd && !firstConflict(slot.startAt, slot.endAt, fixedBusy));
+    const shiftedValid = shiftedSlots.length > 0 && shiftedSlots.every((slot) => {
+      const task = request.tasks.find((item) => item.taskId === slot.taskId)?.candidate;
+      return slot.endAt <= Math.min(dayEnd, task?.timeWindow.latestEnd ?? dayEnd)
+        && !firstConflict(slot.startAt, slot.endAt, fixedBusy);
+    });
     if (shiftedValid) {
       alternatives.push({
         id: this.options.newId('alternative'),

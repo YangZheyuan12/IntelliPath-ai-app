@@ -70,6 +70,18 @@ function createHarness() {
 }
 
 describe('第三部分最短闭环', () => {
+  it('拖动后超出截止时间或重复提交发生冲突时不写入', async () => {
+    const harness = createHarness();
+    const candidate = await harness.service.discoverFromText('复习课程', 'student-1');
+    const planned = await harness.service.approveAndPlan({ candidateId: candidate.id, date: '2026-12-26', timeZone: 'Asia/Shanghai', userId: 'student-1' });
+    const invalid = structuredClone(planned);
+    invalid.candidate.timeWindow.latestEnd = invalid.proposal.slots[0].endAt - 1;
+    await expect(harness.service.commitPlan(invalid, 'Asia/Shanghai')).rejects.toThrow('允许时段');
+    expect(await harness.timeSlots.listByDate('2026-12-26')).toHaveLength(0);
+    await harness.service.commitPlan(planned, 'Asia/Shanghai');
+    await expect(harness.service.commitPlan(planned, 'Asia/Shanghai')).rejects.toThrow('冲突');
+    expect(await harness.timeSlots.listByDate('2026-12-26')).toHaveLength(1);
+  });
   it('聊天识别 → 人工确认 → 排程 → 时间轴 → 通知完成 → 执行记录', async () => {
     const harness = createHarness();
     const candidate = await harness.service.discoverFromText('完成小组报告，整理材料后提交。', 'student-1');
