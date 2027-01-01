@@ -3,6 +3,7 @@ import {
   assertContractValid,
   validateTaskCandidate,
   type ConfirmedTaskCandidate,
+  type TaskClarificationResponse,
   type TaskCandidate,
 } from '@/domain/contracts';
 import { DomainError } from '@/domain/errors';
@@ -22,6 +23,29 @@ export class IntakeService {
   save(candidates: TaskCandidate[]): Promise<void> {
     candidates.forEach((candidate) => assertContractValid(validateTaskCandidate(candidate)));
     return this.repository.upsertMany(candidates);
+  }
+
+  /**
+   * 用户在「待过目」阶段补充或修正识别结果。
+   *
+   * 这里复用 Clarification 契约允许的字段，避免 UI 自己拼出一套与 A/B
+   * 不兼容的编辑模型；每次保存都递增 revision，后续确认和排程会拿到
+   * 最新快照。
+   */
+  async update(
+    id: string,
+    updates: TaskClarificationResponse['updates'],
+  ): Promise<TaskCandidate> {
+    const candidate = await this.repository.get(id);
+    if (!candidate) throw new DomainError('待确认任务不存在');
+    const updated: TaskCandidate = {
+      ...candidate,
+      ...updates,
+      revision: candidate.revision + 1,
+    };
+    assertContractValid(validateTaskCandidate(updated));
+    await this.repository.upsertMany([updated]);
+    return updated;
   }
 
   async approve(id: string): Promise<ConfirmedTaskCandidate> {

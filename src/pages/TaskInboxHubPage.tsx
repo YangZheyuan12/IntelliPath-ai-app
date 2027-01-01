@@ -9,6 +9,7 @@ import { useIntakeStore } from '@/store/useIntakeStore';
 import { usePlanningStore } from '@/store/usePlanningStore';
 import { useTaskStore } from '@/store/useTaskStore';
 import { useUiStore } from '@/store/useUiStore';
+import type { TaskCandidate } from '@/domain/contracts';
 
 type InboxTab = 'pending' | 'confirmed' | 'sources';
 
@@ -29,7 +30,7 @@ function chipText(value: string) {
 export function TaskInboxHubPage() {
   const navigate = useNavigate();
   const date = useDayStore((state) => state.date);
-  const { candidates, loading, error, loadPending, confirm, ignore } = useIntakeStore();
+  const { candidates, loading, error, loadPending, confirm, ignore, updateCandidate } = useIntakeStore();
   const discoverFromText = useIntakeStore((state) => state.discoverFromText);
   const generateFromCandidate = usePlanningStore((state) => state.generateFromCandidate);
   const addTask = useTaskStore((state) => state.add);
@@ -39,6 +40,17 @@ export function TaskInboxHubPage() {
   const [manualText, setManualText] = useState('');
   const [manualMode, setManualMode] = useState<'task' | 'discover'>('task');
   const [confirmedTitles, setConfirmedTitles] = useState<string[]>([]);
+  const [editingCandidate, setEditingCandidate] = useState<TaskCandidate | null>(null);
+  const [editTitle, setEditTitle] = useState('');
+  const [editDescription, setEditDescription] = useState('');
+  const [editDuration, setEditDuration] = useState('');
+  const [editLocation, setEditLocation] = useState('');
+  const [editEnvironment, setEditEnvironment] = useState<'indoor' | 'outdoor' | 'either' | ''>('');
+  const [editDevice, setEditDevice] = useState<'computer' | 'phone' | 'tablet' | 'none' | ''>('');
+  const [editResources, setEditResources] = useState('');
+  const [editImportance, setEditImportance] = useState<TaskCandidate['importance']>(3);
+  const [editUrgency, setEditUrgency] = useState<TaskCandidate['urgency']>(3);
+  const [savingDetails, setSavingDetails] = useState(false);
 
   useEffect(() => {
     void loadPending();
@@ -91,6 +103,59 @@ export function TaskInboxHubPage() {
       pushToast('已生成一条演示识别结果');
     } catch (error) {
       pushToast(error instanceof Error ? error.message : '生成演示事项失败', 'error');
+    }
+  };
+
+  const openCandidateDetails = (candidate: TaskCandidate) => {
+    setEditingCandidate(candidate);
+    setEditTitle(candidate.title);
+    setEditDescription(candidate.description ?? '');
+    setEditDuration(candidate.expectedDurationMin?.toString() ?? '');
+    setEditLocation(candidate.location?.label ?? '');
+    setEditEnvironment(candidate.conditions.environment ?? '');
+    setEditDevice(candidate.conditions.device?.[0] ?? '');
+    setEditResources(candidate.resources.map((resource) => resource.label).join(', '));
+    setEditImportance(candidate.importance);
+    setEditUrgency(candidate.urgency);
+  };
+
+  const saveCandidateDetails = async () => {
+    if (!editingCandidate) return;
+    const title = editTitle.trim();
+    if (!title) {
+      pushToast('任务标题不能为空', 'error');
+      return;
+    }
+    setSavingDetails(true);
+    try {
+      const labels = editResources.split(',').map((item) => item.trim()).filter(Boolean);
+      const existingByLabel = new Map(editingCandidate.resources.map((resource) => [resource.label, resource]));
+      await updateCandidate(editingCandidate.id, {
+        title,
+        description: editDescription.trim() || undefined,
+        expectedDurationMin: editDuration ? Math.max(5, Number(editDuration)) : undefined,
+        location: editLocation.trim()
+          ? { ...(editingCandidate.location ?? {}), label: editLocation.trim(), resolution: editingCandidate.location?.resolution ?? 'raw_text' }
+          : undefined,
+        conditions: {
+          ...editingCandidate.conditions,
+          environment: editEnvironment || 'either',
+          device: editDevice ? [editDevice] : undefined,
+        },
+        resources: labels.map((label) => ({
+          type: existingByLabel.get(label)?.type ?? 'custom',
+          label,
+          required: existingByLabel.get(label)?.required ?? true,
+        })),
+        importance: editImportance,
+        urgency: editUrgency,
+      });
+      setEditingCandidate(null);
+      pushToast('任务详情已保存，版本已更新');
+    } catch (error) {
+      pushToast(error instanceof Error ? error.message : '保存详情失败', 'error');
+    } finally {
+      setSavingDetails(false);
     }
   };
 
@@ -185,6 +250,7 @@ export function TaskInboxHubPage() {
                   confirmText="确认并排程"
                   onConfirm={() => void handleConfirm(candidate.id)}
                   onIgnore={() => void ignore(candidate.id)}
+                  onDetails={() => openCandidateDetails(candidate)}
                 />
                 <div className="mt-2 flex flex-wrap gap-1.5 px-1">
                   {candidate.location?.label && chipText(`地点 · ${candidate.location.label}`)}
@@ -240,6 +306,32 @@ export function TaskInboxHubPage() {
           <textarea id="manual-task" autoFocus value={manualText} onChange={(event) => setManualText(event.target.value)} placeholder={manualMode === 'discover' ? '例如：周五前在图书馆完成小组报告，需要电脑和网络。' : '例如：周五前提交实验报告'} className="min-h-[120px] w-full resize-none rounded-card border border-line bg-surface-sunken p-3 text-body text-ink outline-none focus:border-accent" />
           <p className="text-caption leading-5 text-ink-faint">{manualMode === 'discover' ? '识别结果会先进入待过目列表，确认后才会生成排程。' : '先进入任务清单，稍后可以在计划画布中拖到合适的时间。'}</p>
         </div>
+      </Sheet>
+
+      <Sheet
+        open={editingCandidate !== null}
+        onClose={() => setEditingCandidate(null)}
+        title="任务详情"
+        action={<SheetActionButton onClick={() => void saveCandidateDetails()} disabled={savingDetails}>{savingDetails ? '保存中…' : '保存'}</SheetActionButton>}
+      >
+        {editingCandidate && <div className="space-y-4 pt-4">
+          <label className="block text-caption font-medium text-ink-muted">标题<input value={editTitle} onChange={(event) => setEditTitle(event.target.value)} className="mt-1 w-full rounded-card border border-line bg-surface-sunken p-3 text-body text-ink outline-none focus:border-accent" /></label>
+          <label className="block text-caption font-medium text-ink-muted">描述<textarea value={editDescription} onChange={(event) => setEditDescription(event.target.value)} className="mt-1 min-h-[84px] w-full resize-none rounded-card border border-line bg-surface-sunken p-3 text-body text-ink outline-none focus:border-accent" /></label>
+          <div className="grid grid-cols-2 gap-3">
+            <label className="text-caption font-medium text-ink-muted">预计时长（分钟）<input type="number" min="5" value={editDuration} onChange={(event) => setEditDuration(event.target.value)} className="mt-1 w-full rounded-card border border-line bg-surface-sunken p-3 text-body text-ink outline-none focus:border-accent" /></label>
+            <label className="text-caption font-medium text-ink-muted">地点<input value={editLocation} onChange={(event) => setEditLocation(event.target.value)} className="mt-1 w-full rounded-card border border-line bg-surface-sunken p-3 text-body text-ink outline-none focus:border-accent" /></label>
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            <label className="text-caption font-medium text-ink-muted">环境<select value={editEnvironment} onChange={(event) => setEditEnvironment(event.target.value as typeof editEnvironment)} className="mt-1 w-full rounded-card border border-line bg-surface-sunken p-3 text-body text-ink outline-none focus:border-accent"><option value="">未指定</option><option value="indoor">室内</option><option value="outdoor">室外</option><option value="either">均可</option></select></label>
+            <label className="text-caption font-medium text-ink-muted">设备<select value={editDevice} onChange={(event) => setEditDevice(event.target.value as typeof editDevice)} className="mt-1 w-full rounded-card border border-line bg-surface-sunken p-3 text-body text-ink outline-none focus:border-accent"><option value="">未指定</option><option value="computer">电脑</option><option value="phone">手机</option><option value="tablet">平板</option><option value="none">无需设备</option></select></label>
+          </div>
+          <label className="block text-caption font-medium text-ink-muted">所需资源（用逗号分隔）<input value={editResources} onChange={(event) => setEditResources(event.target.value)} placeholder="电脑, 网络, 证件" className="mt-1 w-full rounded-card border border-line bg-surface-sunken p-3 text-body text-ink outline-none focus:border-accent" /></label>
+          <div className="grid grid-cols-2 gap-3">
+            <label className="text-caption font-medium text-ink-muted">重要程度：{editImportance}<input type="range" min="1" max="5" value={editImportance} onChange={(event) => setEditImportance(Number(event.target.value) as TaskCandidate['importance'])} className="mt-2 w-full accent-[var(--color-accent)]" /></label>
+            <label className="text-caption font-medium text-ink-muted">紧急程度：{editUrgency}<input type="range" min="1" max="5" value={editUrgency} onChange={(event) => setEditUrgency(Number(event.target.value) as TaskCandidate['urgency'])} className="mt-2 w-full accent-[var(--color-accent)]" /></label>
+          </div>
+          <div className="rounded-card bg-surface-sunken p-3 text-caption leading-5 text-ink-muted">识别依据：{editingCandidate.evidence.map((item) => item.excerpt).join('；')}</div>
+        </div>}
       </Sheet>
     </div>
   );

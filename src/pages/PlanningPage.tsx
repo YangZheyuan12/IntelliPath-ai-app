@@ -6,7 +6,10 @@ import { Sheet } from '@/components/ui/Sheet';
 import { usePlanningStore } from '@/store/usePlanningStore';
 import { useUiStore } from '@/store/useUiStore';
 import { useDayStore } from '@/store/useDayStore';
-import type { PlanProposal, PlannedTaskSlot } from '@/domain/contracts';
+import { useRangeStore } from '@/store/useRangeStore';
+import { monthGrid, monthLabel, toMonthKey, weekKeys, weekdayLabel } from '@/utils/date';
+import type { ConstraintViolation, PlanProposal, PlannedTaskSlot } from '@/domain/contracts';
+import type { TimeSlot } from '@/domain/types';
 
 type ViewMode = 'canvas' | 'week' | 'calendar';
 type CanvasNode = {
@@ -64,6 +67,32 @@ function proposalNodes(proposal: PlanProposal): CanvasNode[] {
   return [...demoNodes, ...tasks].sort((a, b) => a.startMin - b.startMin);
 }
 
+function timeSlotNode(slot: TimeSlot): CanvasNode {
+  return {
+    id: slot.id,
+    content: slot.content,
+    startMin: slot.startMin,
+    endMin: slot.endMin > slot.startMin ? slot.endMin : slot.startMin + 30,
+    kind: 'task',
+    location: slot.locationLabel,
+    reasons: slot.planningReasons,
+    sourceSlotId: slot.id,
+  };
+}
+
+function violationLabel(code: ConstraintViolation['code']) {
+  const labels: Record<ConstraintViolation['code'], string> = {
+    time_conflict: '时间冲突',
+    deadline_risk: '截止风险',
+    dependency_violation: '依赖未满足',
+    resource_unavailable: '资源不可用',
+    condition_unsatisfied: '条件不满足',
+    travel_time_insufficient: '出行时间不足',
+    rest_boundary_violation: '休息边界冲突',
+  };
+  return labels[code];
+}
+
 export function PlanningPage() {
   const navigate = useNavigate();
   const proposal = usePlanningStore((state) => state.proposal);
@@ -73,12 +102,16 @@ export function PlanningPage() {
   const planningError = usePlanningStore((state) => state.error);
   const generateFromCandidate = usePlanningStore((state) => state.generateFromCandidate);
   const updateDraftSlotTime = usePlanningStore((state) => state.updateDraftSlotTime);
+  const selectAlternative = usePlanningStore((state) => state.selectAlternative);
   const commitDraft = usePlanningStore((state) => state.commitDraft);
   const today = useDayStore((state) => state.date);
+  const rangeSlots = useRangeStore((state) => state.slots);
+  const loadRange = useRangeStore((state) => state.loadRange);
   const pushToast = useUiStore((state) => state.pushToast);
   const [mode, setMode] = useState<ViewMode>('canvas');
   const [nodes, setNodes] = useState<CanvasNode[]>([]);
   const [selected, setSelected] = useState<CanvasNode | null>(null);
+  const [selectedViolation, setSelectedViolation] = useState<ConstraintViolation | null>(null);
   const [draggingId, setDraggingId] = useState<string | null>(null);
   const [aiBusy, setAiBusy] = useState(false);
 
@@ -93,6 +126,24 @@ export function PlanningPage() {
   const dateLabel = proposal ? formatDate(proposal.date) : '今天';
   const taskNodes = useMemo(() => nodes.filter((node) => node.kind === 'task'), [nodes]);
   const hasConflict = Boolean(proposal?.violations.some((violation) => violation.blocking));
+  const viewDate = proposal?.date ?? today;
+  const weekDays = useMemo(() => weekKeys(viewDate), [viewDate]);
+  const monthKey = toMonthKey(viewDate);
+  const calendarCells = useMemo(() => monthGrid(monthKey), [monthKey]);
+  const rangeStart = mode === 'calendar' ? calendarCells[0]?.dateKey ?? viewDate : weekDays[0] ?? viewDate;
+  const rangeEnd = mode === 'calendar' ? calendarCells[calendarCells.length - 1]?.dateKey ?? viewDate : weekDays[6] ?? viewDate;
+
+  useEffect(() => {
+    if (mode !== 'canvas') void loadRange(rangeStart, rangeEnd);
+  }, [loadRange, mode, rangeEnd, rangeStart]);
+
+  const displayNodesForDate = (dateKey: string): CanvasNode[] => {
+    const persisted = rangeSlots.filter((slot) => slot.date === dateKey).map(timeSlotNode);
+    const draft = proposal?.date === dateKey
+      ? proposal.slots.filter((slot) => !persisted.some((item) => item.content === slot.content)).map((slot) => proposalNodes({ ...proposal, slots: [slot] }).find((item) => item.kind === 'task')).filter((item): item is CanvasNode => Boolean(item))
+      : [];
+    return [...persisted, ...draft].sort((a, b) => a.startMin - b.startMin);
+  };
 
   const moveNode = (id: string, delta: number) => {
     const node = nodes.find((item) => item.id === id);
@@ -181,12 +232,58 @@ export function PlanningPage() {
           {planningError && <div className="mt-3 rounded-card bg-heart-soft px-3 py-2 text-caption text-heart">{planningError}</div>}
         </section>
 
-        {mode !== 'canvas' ? (
-          <section className="rounded-card border border-dashed border-line bg-surface p-5 text-center">
-            <p className="text-lead font-medium text-ink">{mode === 'week' ? '周视图' : '日历视图'}正在接入同一份计划数据</p>
-            <p className="mt-1 text-body text-ink-muted">先在画布拖拽调整，切换视图时会保持同一套时间段。</p>
-            <button type="button" className="press mt-4 rounded-pill bg-accent-soft px-4 py-2 text-body font-medium text-accent" onClick={() => setMode('canvas')}>回到画布</button>
+        {proposal && proposal.alternatives.length > 0 && (
+          <section className="space-y-3 rounded-card border border-line bg-surface p-4">
+            <div className="flex items-center justify-between gap-3">
+              <div><p className="text-caption font-medium text-accent">方案对比</p><h2 className="mt-1 text-body font-semibold text-ink">选择更适合今天的节奏</h2></div>
+              <span className="text-caption text-ink-muted">{proposal.alternatives.length} 个方案</span>
+            </div>
+            <div className="space-y-2">
+              {proposal.alternatives.map((alternative, index) => {
+                const active = proposal.recommendedAlternativeId === alternative.id;
+                return <button key={alternative.id} type="button" className={`press w-full rounded-card border p-3 text-left ${active ? 'border-accent bg-accent-soft' : 'border-line bg-surface'}`} onClick={() => { selectAlternative(alternative.id); pushToast(`已采用${index === 0 ? '推荐' : '备选'}方案，确认计划后生效`); }}>
+                  <div className="flex items-center justify-between gap-2"><span className="text-body font-medium text-ink">{index === 0 ? '推荐方案' : `备选方案 ${index}`}</span><span className="text-caption text-ink-muted">评分 {Math.round(alternative.score)}</span></div>
+                  <p className="mt-1 text-caption leading-5 text-ink-muted">{alternative.tradeOffs.join('；') || '保持当前任务顺序'}</p>
+                  {active && <span className="mt-2 inline-flex rounded-pill bg-accent px-2 py-1 text-caption text-accent-fg">当前采用</span>}
+                </button>;
+              })}
+            </div>
           </section>
+        )}
+
+        {proposal?.violations.length ? (
+          <section className="space-y-2 rounded-card border border-line bg-surface p-4">
+            <div className="flex items-center justify-between"><h2 className="text-body font-semibold text-ink">需要处理的约束</h2><span className="text-caption text-ink-muted">{proposal.violations.length} 项</span></div>
+            {proposal.violations.map((violation, index) => <button key={`${violation.code}-${index}`} type="button" className={`press w-full rounded-card border p-3 text-left ${violation.blocking ? 'border-heart/30 bg-heart-soft' : 'border-line bg-surface-sunken'}`} onClick={() => setSelectedViolation(violation)}>
+              <div className="flex items-center justify-between gap-2"><span className={`text-body font-medium ${violation.blocking ? 'text-heart' : 'text-ink'}`}>{violationLabel(violation.code)}</span><span className="text-caption text-ink-muted">{violation.blocking ? '阻塞' : '提示'}</span></div>
+              <p className="mt-1 text-caption leading-5 text-ink-muted">{violation.message}</p>
+            </button>)}
+          </section>
+        ) : null}
+
+        {mode !== 'canvas' ? (
+          mode === 'week' ? (
+            <section className="space-y-3 rounded-card border border-line bg-surface p-4">
+              <div className="flex items-center justify-between"><div><p className="text-caption text-ink-muted">本周计划</p><p className="text-body font-medium text-ink">拖动编辑请回到画布</p></div><button type="button" className="press rounded-pill bg-accent-soft px-3 py-2 text-caption font-medium text-accent" onClick={() => setMode('canvas')}>回到画布</button></div>
+              <div className="grid grid-cols-7 gap-1.5">
+                {weekDays.map((day) => {
+                  const dayNodes = displayNodesForDate(day);
+                  return <div key={day} className={`min-h-[150px] rounded-card border p-2 ${day === viewDate ? 'border-accent bg-accent-soft/40' : 'border-line bg-surface-sunken/40'}`}>
+                    <div className="mb-2 flex items-baseline justify-between gap-1"><span className="text-caption font-medium text-ink">{weekdayLabel(day)}</span><span className="text-caption text-ink-faint">{day.slice(8)}</span></div>
+                    <div className="space-y-1.5">{dayNodes.length === 0 ? <p className="text-[11px] text-ink-faint">空闲</p> : dayNodes.map((node) => <button key={node.id} type="button" className="press w-full rounded-md bg-surface px-1.5 py-1 text-left shadow-card" onClick={() => setSelected(node)}><p className="truncate text-[11px] font-medium text-ink">{node.content}</p><p className="mt-0.5 text-[10px] text-ink-muted">{formatMinute(node.startMin)}</p></button>)}</div>
+                  </div>;
+                })}
+              </div>
+            </section>
+          ) : (
+            <section className="space-y-3 rounded-card border border-line bg-surface p-4">
+              <div className="flex items-center justify-between"><div><p className="text-caption text-ink-muted">月历</p><p className="text-body font-medium text-ink">{monthLabel(monthKey)}</p></div><button type="button" className="press rounded-pill bg-accent-soft px-3 py-2 text-caption font-medium text-accent" onClick={() => setMode('canvas')}>回到画布</button></div>
+              <div className="grid grid-cols-7 gap-1 text-center text-[11px] text-ink-muted">{['一', '二', '三', '四', '五', '六', '日'].map((day) => <span key={day} className="py-1">{day}</span>)}</div>
+              <div className="grid grid-cols-7 gap-1.5">
+                {calendarCells.map((cell) => { const dayNodes = displayNodesForDate(cell.dateKey); return <button key={cell.dateKey} type="button" className={`press min-h-[72px] rounded-card border p-1.5 text-left ${cell.dateKey === viewDate ? 'border-accent bg-accent-soft/50' : cell.inMonth ? 'border-line bg-surface' : 'border-transparent bg-surface-sunken/40'}`} onClick={() => dayNodes[0] && setSelected(dayNodes[0])}><div className="flex items-center justify-between"><span className={`text-caption ${cell.inMonth ? 'text-ink' : 'text-ink-faint'}`}>{cell.day}</span>{dayNodes.length > 0 && <span className="rounded-full bg-accent px-1.5 text-[10px] text-accent-fg">{dayNodes.length}</span>}</div>{dayNodes[0] && <p className="mt-2 truncate text-[10px] text-ink-muted">{dayNodes[0].content}</p>}</button>; })}
+              </div>
+            </section>
+          )
         ) : (
           <section className="overflow-hidden rounded-card border border-line bg-surface" data-no-swipe>
             <div className="flex items-center justify-between border-b border-line px-4 py-3">
@@ -225,7 +322,7 @@ export function PlanningPage() {
 
         <div className="grid grid-cols-2 gap-2">
           <button type="button" className="press rounded-card border border-line bg-surface py-3 text-body font-medium text-ink" onClick={() => navigate('/planning/travel')}>协定出行</button>
-          <button type="button" className="press rounded-card bg-accent py-3 text-body font-medium text-accent-fg disabled:opacity-50" onClick={() => void savePlan()} disabled={planningLoading || proposal?.status === 'confirmed'}>{proposal?.status === 'confirmed' ? '计划已确认' : planningLoading ? '保存中…' : '确认计划'}</button>
+          <button type="button" className="press rounded-card bg-accent py-3 text-body font-medium text-accent-fg disabled:opacity-50" onClick={() => void savePlan()} disabled={planningLoading || proposal?.status === 'confirmed' || hasConflict}>{proposal?.status === 'confirmed' ? '计划已确认' : hasConflict ? '先处理冲突' : planningLoading ? '保存中…' : '确认计划'}</button>
         </div>
       </main>
 
@@ -237,6 +334,14 @@ export function PlanningPage() {
           {selected.reasons && <div><p className="text-caption text-ink-muted">为什么这样排</p><ul className="mt-1 space-y-1 text-body text-ink-soft">{selected.reasons.map((reason) => <li key={reason}>· {reason}</li>)}</ul></div>}
           {selected.warnings?.length ? <div className="rounded-card bg-heart-soft p-3 text-body text-heart">{selected.warnings.join('；')}</div> : null}
           {selected.kind === 'task' && <div className="flex gap-2"><button type="button" className="press flex-1 rounded-card border border-line py-3 text-body text-ink" onClick={() => moveNode(selected.id, -15)}>提前 15 分钟</button><button type="button" className="press flex-1 rounded-card bg-accent py-3 text-body text-accent-fg" onClick={() => { moveNode(selected.id, 15); setSelected(null); }}>推迟 15 分钟</button></div>}
+        </div>}
+      </Sheet>
+
+      <Sheet open={selectedViolation !== null} onClose={() => setSelectedViolation(null)} title={selectedViolation ? violationLabel(selectedViolation.code) : '约束详情'}>
+        {selectedViolation && <div className="space-y-4 pt-4">
+          <div className={`rounded-card p-3 ${selectedViolation.blocking ? 'bg-heart-soft text-heart' : 'bg-surface-sunken text-ink'}`}><p className="text-body font-medium">{selectedViolation.blocking ? '这项冲突会阻止计划提交' : '这是一条优化提示'}</p><p className="mt-1 text-caption leading-5">{selectedViolation.message}</p></div>
+          {selectedViolation.taskIds.length > 0 && <div><p className="text-caption text-ink-muted">涉及任务</p><p className="mt-1 break-all text-body text-ink">{selectedViolation.taskIds.join('、')}</p></div>}
+          <div className="flex gap-2"><button type="button" className="press flex-1 rounded-card border border-line py-3 text-body text-ink" onClick={() => setSelectedViolation(null)}>知道了</button><button type="button" className="press flex-1 rounded-card bg-accent py-3 text-body text-accent-fg" onClick={() => { setSelectedViolation(null); void runAiPlan(); }}>让 AI 重排</button></div>
         </div>}
       </Sheet>
     </div>

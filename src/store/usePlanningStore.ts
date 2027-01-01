@@ -23,6 +23,7 @@ interface PlanningState {
     timeZone?: string,
   ) => Promise<PlanProposal>;
   updateDraftSlotTime: (slotId: string, startMin: number, endMin: number) => void;
+  selectAlternative: (alternativeId: string) => void;
   commitDraft: () => Promise<CommittedLoopResult>;
   clearError: () => void;
 }
@@ -81,6 +82,21 @@ export const usePlanningStore = create<PlanningState>((set, get) => ({
       }
       : slot);
     set({ proposal: { ...proposal, slots: nextSlots } });
+  },
+
+  selectAlternative(alternativeId) {
+    const proposal = get().proposal;
+    if (!proposal || proposal.status !== 'draft') return;
+    const alternative = proposal.alternatives.find((item) => item.id === alternativeId);
+    if (!alternative) return;
+    set({
+      proposal: {
+        ...proposal,
+        slots: structuredClone(alternative.slots),
+        score: alternative.score,
+        recommendedAlternativeId: alternative.id,
+      },
+    });
   },
 
   async commitDraft() {

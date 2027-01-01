@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import type { ConfirmedTaskCandidate, TaskCandidate } from '@/domain/contracts';
+import type { ConfirmedTaskCandidate, TaskCandidate, TaskClarificationResponse } from '@/domain/contracts';
 import { IntakeService } from '@/services/intake';
 import { clock, repos, shortestLoopService } from './bootstrap';
 
@@ -12,6 +12,10 @@ interface IntakeState {
   loadPending: () => Promise<void>;
   confirm: (id: string) => Promise<ConfirmedTaskCandidate>;
   ignore: (id: string) => Promise<void>;
+  updateCandidate: (
+    id: string,
+    updates: TaskClarificationResponse['updates'],
+  ) => Promise<TaskCandidate>;
   discoverFromText: (text: string) => Promise<TaskCandidate>;
 }
 
@@ -35,6 +39,13 @@ export const useIntakeStore = create<IntakeState>((set) => ({
   async ignore(id) {
     await intakeService.ignore(id);
     set((state) => ({ candidates: state.candidates.filter((item) => item.id !== id) }));
+  },
+  async updateCandidate(id, updates) {
+    const updated = await intakeService.update(id, updates);
+    set((state) => ({
+      candidates: state.candidates.map((item) => item.id === id ? updated : item),
+    }));
+    return updated;
   },
   async discoverFromText(text) {
     const candidate = await shortestLoopService.discoverFromText(text, 'demo-user');

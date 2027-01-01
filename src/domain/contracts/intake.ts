@@ -99,6 +99,7 @@ export interface TaskClarificationResponse {
     | 'title' | 'description' | 'people' | 'carryItems' | 'amount'
     | 'weatherSensitive' | 'expectedDurationMin' | 'timeWindow'
     | 'location' | 'dependencies' | 'resources' | 'conditions'
+    | 'importance' | 'urgency' | 'energyDemand'
   >>;
 }
 
