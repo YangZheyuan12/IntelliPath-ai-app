@@ -11,6 +11,7 @@ import { CalendarPage } from '@/pages/CalendarPage';
 import { MePage } from '@/pages/MePage';
 import { AiAnalysisPage } from '@/pages/AiAnalysisPage';
 import { TaskInboxPage } from '@/pages/TaskInboxPage';
+import { TaskInboxHubPage } from '@/pages/TaskInboxHubPage';
 import { PlanningPage } from '@/pages/PlanningPage';
 import { ChangePreviewPage } from '@/pages/ChangePreviewPage';
 import { InsightsPage } from '@/pages/InsightsPage';
@@ -33,7 +34,8 @@ export function AppRouter() {
           <Route path="/today" element={<TodayPage />} />
           <Route path="/section/:sectionId" element={<SectionPage />} />
           <Route path="/week-section/:sectionId" element={<SectionWeekPage />} />
-          <Route path="/tasks" element={<TasksPage />} />
+          <Route path="/tasks" element={<TaskInboxHubPage />} />
+          <Route path="/tasks/list" element={<TasksPage />} />
           <Route path="/tasks/deadline" element={<TaskKindPage kind="deadline" />} />
           <Route path="/tasks/goal" element={<TaskKindPage kind="goal" />} />
           <Route path="/timeline" element={<TimelinePage />} />

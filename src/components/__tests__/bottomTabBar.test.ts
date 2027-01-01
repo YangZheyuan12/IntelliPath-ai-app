@@ -53,10 +53,10 @@ function mount(initialPath: string): HTMLElement {
 const indicatorOf = (container: HTMLElement) => container.querySelector('nav span[aria-hidden]')!;
 
 describe('BottomTabBar — 滑动指示器', () => {
-  it('五个 Tab 都在（今日 / 任务 / 时间轴 / 日历 / 我的）', () => {
+  it('四个 Tab 都在（今日 / 任务 / 计划 / 我的）', () => {
     const container = mount('/today');
     const labels = Array.from(container.querySelectorAll('a')).map((a) => a.textContent);
-    expect(labels).toEqual(['今日', '任务', '时间轴', '日历', '我的']);
+    expect(labels).toEqual(['今日', '任务', '计划', '我的']);
   });
 
   it('在 Tab 页：指示器显示，当前项标记 aria-current', () => {
