@@ -45,6 +45,7 @@ export function AppRouter() {
           <Route path="/ai/analysis" element={<AiAnalysisPage />} />
           <Route path="/intake" element={<TaskInboxPage />} />
           <Route path="/planning" element={<PlanningPage />} />
+          <Route path="/planning/context" element={<ContextIntegrationPage />} />
           <Route path="/planning/travel" element={<TravelPlanningPage />} />
           <Route path="/planning/integration" element={<ContextIntegrationPage />} />
           <Route path="/planning/change-preview" element={<ChangePreviewPage />} />

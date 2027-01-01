@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { PageHeader } from '@/components/layout/PageHeader';
 import { Icon } from '@/components/ui/Icon';
 import { Sheet } from '@/components/ui/Sheet';
+import { ContextOverviewCard } from '@/components/context';
 import { usePlanningStore } from '@/store/usePlanningStore';
 import { useUiStore } from '@/store/useUiStore';
 import { useDayStore } from '@/store/useDayStore';
@@ -209,6 +210,8 @@ export function PlanningPage() {
       />
 
       <main className="space-y-4 px-5 py-4">
+        <ContextOverviewCard />
+
         <div className="flex rounded-pill bg-surface-sunken p-1" role="tablist" aria-label="计划视图">
           {([
             ['canvas', '画布'],
