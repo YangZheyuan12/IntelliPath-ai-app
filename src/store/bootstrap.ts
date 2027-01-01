@@ -36,6 +36,7 @@ import {
   DemoPersonalContextProvider,
   ExecutionLearningService,
 } from '@/services/personalization';
+import { RhythmInsightEngine } from '@/services/insights';
 import { ShortestLoopService } from '@/services/demo';
 import { MockTravelPlanner, TravelNegotiationService } from '@/services/travel';
 
@@ -69,6 +70,8 @@ const planCommitService = new PlanCommitService(repos.timeSlots, clock, newId);
 export const reminderExecutor = new DelegatingReminderExecutor(new MemoryReminderExecutor());
 export const travelPlanner = new MockTravelPlanner();
 export const travelNegotiationService = new TravelNegotiationService(travelPlanner);
+export const demoPersonalContextProvider = new DemoPersonalContextProvider();
+export const rhythmInsightEngine = new RhythmInsightEngine();
 const executionLearning = new ExecutionLearningService(
   repos.executionRecords,
   () => createContractMeta('D'),
@@ -97,7 +100,7 @@ export const shortestLoopService = new ShortestLoopService({
   extractor: new RuleBasedIntakeExtractor({ newId: () => newId('candidate') }),
   intake: intakeService,
   context: new DemoContextProvider(),
-  personalContext: new DemoPersonalContextProvider(),
+  personalContext: demoPersonalContextProvider,
   planning: planningService,
   planCommit: planCommitService,
   reminderExecutor,
