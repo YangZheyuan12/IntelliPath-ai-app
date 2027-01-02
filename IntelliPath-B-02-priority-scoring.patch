@@ -1,0 +1,1047 @@
+diff --git a/docs/B-PLANNING-SCORING.md b/docs/B-PLANNING-SCORING.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..94ebc6641fa7254f76430a527e4cd1090c4df2d6
+--- /dev/null
++++ b/docs/B-PLANNING-SCORING.md
+@@ -0,0 +1,92 @@
++# B 模块 · 阶段二：优先级与排程评分
++
++阶段一补丁 `IntelliPath-B-01-constraint-planning.patch` 已应用后使用。
++继续基于原团队提交 `226e58f7f4a0e248ba0d542ac60ffbe6af21af78`。
++不增加第三方依赖，不改变公共契约 v1.1.0、PlanningService、PlanningRequest、
++PlanProposal、PlannedTaskSlot、PlanAlternative 或 A/C/D 的真实连接。
++
++## 1. 三层评分
++
++### 任务优先级（TaskPriorityScorer）
++
++仅影响求解遍历顺序与部分方案比较，不是可行性判定。
++
++- 排序分 = 9 × importance + 7 × urgency + 0.2 × deadlinePressure。
++- importance、urgency 必须为 1–5 整数，energyDemand 必须是 low/medium/high。
++- deadlinePressure = 100 × clamp(1 − slackMin/240, 0, 1)。
++  slackMin = (实际截止 − max(请求时间, 最早可开始时刻) − 任务时长) / 60000。
++  无明确截止时压力为 0（不把 23:59 技术边界当作截止）。
++- importance ≥ 4 且 urgency ≥ 4 视为重点任务；前置节点继承后继节点的排序优先级、
++  重点标记和最晚开始提示，但不修改用户提供的重要性、紧急性及候选评分。
++- 当部分任务无法安排，优先保留直接重点任务，再比较覆盖数、优先级总和和质量。
++  由于硬约束阻断仍禁止提交部分草稿，此规则用于展示优先保留的时间段。
++
++### 候选时间评分（CandidateSlotScorer）
++
++沿用项目计划文档 4.2 的 30/20/15/15/10/10 六维权重：
++```text
++slot = 0.30 × deadlineSafety
++     + 0.20 × importanceUrgency
++     + 0.15 × energyFit
++     + 0.15 × preferenceFit
++     + 0.10 × travelFit
++     + 0.10 × historyFit
++     - adjacencyPenalty - uncertaintyPenalty
++```
++分量与最终分数均限制为 0–100，内部保留小数，发布 DTO 时四舍五入。
++
++| 维度 | 算法与来源 |
++|---|---|
++| 截止安全 30% | 明确截止前的剩余分钟 / 60 × 100，截断到 0–100；没截止为 50。超过截止的候选在第一阶段过滤，不参与评分。 |
++| 重要紧急 20% | (0.55 × importance + 0.45 × urgency) × 20。任务内部固定，区别于排序分。 |
++| 精力适配 15% | 有效健康摘要与 energyDemand 匹配，例如低精力/高疲劳时，低/中/高需求原始适配分为 100/65/20；按置信度向 50 收缩。未来采样、已过期、不能覆盖执行时段或个人快照过期则为 50。未知不代表恢复。 |
++| 时间偏好 15% | 明确 preferredStart 的偏离距离以 120 分钟线性衰减；无明确偏好时使用 D 的有效专注窗口重合比例，先合并重叠窗口。无数据则 50。 |
++| 出行适配 10% | 仅使用已确认出行，从到达时刻到开始执行的等待时间按 120 分钟线性衰减。无方案为 50，不估计未知距离/费用/位置。 |
++| 历史习惯 10% | 固定中性 50。PlanningRequest 没有任务级历史完成率、历史执行记录或已接受的节律建议。 |
++| 相邻偏好扣分 | 与已知目标期望间隔偏离每 10 分钟扣 1 分，累计最多 8 分；整案复评时双向查找全部槽位。 |
++| 不确定性扣分 | 每项可识别执行条件告警扣 2 分，最多 6 分；例如天气快照不覆盖未来任务。 |
++
++当前 TaskCandidate 没有可靠的工作、休息、运动、社交任务分类，PersonalContext 的
++strategy/workWeight/restWeight/exerciseWeight/socialWeight 不能直接和某项任务对应。
++本阶段只使用明确时间偏好/专注窗口作为可证实的偏好代理，不从标题猜测类别。
++后续 A、D、B 联调可约定兼容的可选分类和任务级历史数据，不先行改变公共接口。
++
++### 整体方案评分（PlanScorer）
++
++- 对所有已排任务**根据最终时间且在完整槽位映射下重新计算**候选分，避免移动方案后理由、分数、相邻惩罚和天气提示过时。
++- 综合分 = 已排任务的未舍入候选分之和 / 请求任务总数 − 连续安排扣分，限定 0–100。
++  不可排任务贡献 0 分（包括规范化阻断的任务），空请求为 0。
++- 新任务间隔不足 15 分钟视为一个连续工作块；每个块累计任务时长超过 120 分钟后，每多 30 分钟扣 1 分，累计最多 8 分。这是可调工程阈值，不是健康诊断。
++- 完整可行方案按真实综合分降序排序，同分优先更早的时刻，再以 taskId 确定性比较。
++  不再按备选序号扣 3 分。推荐为完整候选集合中综合分最高者，可有同分备选。
++- 部分草稿先比较重点任务覆盖、数量、任务排序分之和，再比较综合分；仍有 blocking 约束，不允许提交。
++
++## 2. 有界搜索
++
++规范化任务、固定占用及保护休息 → 根据依赖就绪度选任务 → 每 15 分钟及边界枚举候选 →
++保留三种贪心策略（评分优先、截止优先、最早安排）并增加候选时间 Beam Search：
++任务数 ≤18，宽度 6，每步扩展评分前三个候选与首、尾候选（最多 5 个）；更大任务量回退三种贪心。
++搜索结果和整体后移的候选都必须通过独立 `checkPlacements`，再统一评分、去重、择前三个。
++优先级不能绕过硬约束，不保证全局最优或穷尽所有候选顺序。
++
++## 3. 接口及本阶段限制
++
++- 不修改原 DTO，所有分项在服务内部保留；现有 slot.score、slot.reasons、slot.warnings、
++  alternative.score、proposal.score、summaryReasons 表示实际评分与理由。
++- 健康、天气、路线仅使用给定快照，未接入真实环境/手表/学习服务。
++- 评分权重来自计划文档；具体 60/120/240 分钟阈值、重点等级、Beam 容量为首版工程参数，
++  需要小组联调和真实场景后调优。
++- 既有 UI 手动拖动草稿后未自动重新计算得分，阶段三确认和保存时需要重新验证及评估。
++  本阶段只保证算法产生的推荐和备选评分一致，不宣称已完成持久化、版本控制或动态重排。
++- 与阶段一相同，不替换时区/时间轴适配器，不隐式移动已有日程或放松休息硬约束。
++
++## 4. 验证
++
++```bash
++npx vitest run src/services/planning
++npm run verify
++```
++
++新增 PlanningScoring.test.ts：优先级、继承、非法等级、六维公式、截止缓冲、健康有效性、
++专注窗口重合、路线与历史中性分、天气不确定性扣分、连续任务惩罚、关键任务保护、
++不可行任务的综合分、推荐及备选重评、Beam 规避贪心失败、确定性、大任务量回退。
+diff --git a/src/services/planning/MvpPlanningEngine.ts b/src/services/planning/MvpPlanningEngine.ts
+index b26778187d54c8f23c9647ebf3c6dd7cf3a8ca83..63067d9da1f75640f8bcc6202efeca1adea5ff80 100644
+--- a/src/services/planning/MvpPlanningEngine.ts
++++ b/src/services/planning/MvpPlanningEngine.ts
+@@ -14,38 +14,27 @@ interface Options {
+   now: () => number;
+ }
+ 
+-function averageScore(slots: PlannedTaskSlot[]): number {
+-  return slots.length ? Math.round(slots.reduce((sum, slot) => sum + slot.score, 0) / slots.length) : 0;
+-}
+-
+ /** B 模块基础排程：规范化 DTO → 多策略约束求解 → 独立复核 → 草稿方案。 */
+ export class MvpPlanningEngine implements PlanningEngine {
+   constructor(private readonly options: Options) {}
+ 
+   async propose(request: PlanningRequest): Promise<PlanProposal> {
+     const problem = normalizeProblem(request);
+-    const { primary, variants } = solveBaseline(problem);
++    const { primary, variants } = solveBaseline(problem, request);
+     const slotIds = new Map(primary.slots.map((slot) => [slot.taskId, this.options.newId('slot')]));
+-    const materialize = (slots: PlannedTaskSlot[]) => slots.map((slot) => {
+-      const result = structuredClone(slot);
+-      const task = request.tasks.find((input) => input.taskId === slot.taskId)!.candidate;
+-      const requiresWeather = task.weatherSensitive
+-        || (task.conditions.weather?.length && !task.conditions.weather.includes('any'));
+-      if (requiresWeather && (!request.contextSnapshot.weather
+-        || request.contextSnapshot.weather.expiresAt < slot.endAt)) {
+-        result.warnings.push('天气快照未覆盖完整任务时段，执行前需重新核验');
+-      }
+-      return { ...result, slotId: slotIds.get(slot.taskId)! };
+-    });
++    const materialize = (slots: PlannedTaskSlot[]) => slots.map((slot) => ({
++      ...structuredClone(slot), slotId: slotIds.get(slot.taskId)!,
++    }));
+     const slots = materialize(primary.slots);
+-    const score = averageScore(slots);
++    const score = Math.round(primary.score);
+     const alternatives = variants.map((variant, index) => ({
+       id: this.options.newId('alternative'),
+-      slots: materialize(variant),
+-      score: Math.max(0, averageScore(variant) - index * 3),
++      slots: materialize(variant.slots),
++      score: Math.round(variant.score),
+       tradeOffs: index === 0
+-        ? ['优先保证约束可行与任务覆盖率，再考虑优先级和偏好']
+-        : ['在相同任务集合与硬约束下提供不同的可行时间安排'],
++        ? ['在搜索到的方案中，优先保证重要紧急任务与覆盖率，再比较综合评分']
++        : [`与推荐方案综合评分相差 ${Math.round(primary.score) - Math.round(variant.score)} 分`,
++          '时间安排不同，硬约束已重新复核'],
+     }));
+     return {
+       planId: this.options.newId('plan'),
+@@ -65,7 +54,12 @@ export class MvpPlanningEngine implements PlanningEngine {
+       violations: primary.violations,
+       score,
+       summaryReasons: slots.length > 0
+-        ? ['已生成无重叠时间段并复核硬约束', ...(primary.violations.length ? ['部分任务未能安排，请查阅约束问题'] : [])]
++        ? [
++          '已生成无重叠时间段并复核硬约束',
++          `已安排 ${primary.taskCount}/${request.tasks.length} 项任务，综合评分 ${score}/100`,
++          ...(primary.congestionPenalty > 0 ? ['连续安排时间过长已计入综合评分扣分'] : []),
++          ...(primary.violations.length ? ['部分任务未能安排，请查阅约束问题'] : []),
++        ]
+         : ['没有可提交的时间段'],
+       status: 'draft',
+       generatedAt: this.options.now(),
+diff --git a/src/services/planning/__tests__/PlanningScoring.test.ts b/src/services/planning/__tests__/PlanningScoring.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..a35310b6211295ce51fcff067dd8aeb0cda2b86e
+--- /dev/null
++++ b/src/services/planning/__tests__/PlanningScoring.test.ts
+@@ -0,0 +1,261 @@
++import { describe, expect, it } from 'vitest';
++import type { PlanningRequest, PlanningTaskInput, PlannedTaskSlot } from '@/domain/contracts';
++import { confirmedTaskCandidateFixture, contextSnapshotFixture, personalContextFixture } from '@/domain/contracts/__fixtures__';
++import { MvpPlanningEngine } from '../MvpPlanningEngine';
++import { PlanningService } from '../PlanningService';
++import { normalizeProblem } from '../engine/constraints';
++import { scoreTaskPriority, buildPriorities } from '../engine/TaskPriorityScorer';
++import { scoreCandidateSlot, createSlotScoringContext, SLOT_WEIGHTS } from '../engine/CandidateSlotScorer';
++import { scorePlan, scoreCongestion } from '../engine/PlanScorer';
++import { checkPlacements } from '../engine/baselineSolver';
++import { localMinuteToUnix } from '../timeConversion';
++
++const date = '2027-01-15';
++const timeZone = 'Asia/Shanghai';
++const at = (min: number) => localMinuteToUnix(date, min, timeZone);
++function task(id: string, duration = 30, timeWindow: PlanningTaskInput['candidate']['timeWindow'] = {}): PlanningTaskInput {
++  const candidate: PlanningTaskInput['candidate'] = {
++    ...structuredClone(confirmedTaskCandidateFixture),
++    id: `candidate-${id}`, title: id, expectedDurationMin: duration, timeWindow,
++    importance: 3, urgency: 3, energyDemand: 'medium', resources: [], conditions: {},
++    dependencies: [], location: undefined, weatherSensitive: false,
++  };
++  return { taskId: id, candidateId: candidate.id, candidateRevision: candidate.revision, candidate };
++}
++function request(tasks: PlanningTaskInput[]): PlanningRequest {
++  return {
++    meta: { contractVersion: '1.1.0', requestId: 'req', correlationId: 'corr', producedAt: at(420), producer: 'B' },
++    userId: 'user-demo', date, timeZone, tasks, existingSlots: [], confirmedTravel: [],
++    contextSnapshot: { ...structuredClone(contextSnapshotFixture), capturedAt: at(420), expiresAt: at(1439),
++      weather: { condition: 'clear', observedAt: at(420), expiresAt: at(1439) } },
++    personalContext: { ...structuredClone(personalContextFixture), validUntil: at(1439),
++      currentHealth: undefined, preferredFocusWindows: [{ startMin: 540, endMin: 690 }],
++      protectedRestWindows: [{ startMin: 720, endMin: 780 }] },
++  };
++}
++function setup(input: PlanningRequest) {
++  const problem = normalizeProblem(input);
++  const context = createSlotScoringContext(input, problem);
++  return { problem, context, priorities: buildPriorities(problem.tasks, input.meta.producedAt) };
++}
++function score(input: PlanningRequest, id: string, minute: number) {
++  const { problem, context } = setup(input);
++  return scoreCandidateSlot(problem.tasks.find((item) => item.input.taskId === id)!, at(minute), context, new Map());
++}
++async function plan(input: PlanningRequest) {
++  let id = 0;
++  return new PlanningService(new MvpPlanningEngine({ newId: (prefix) => `${prefix}-${++id}`,
++    now: () => input.meta.producedAt })).propose(input);
++}
++function slot(taskId: string, startMin: number, endMin: number): PlannedTaskSlot {
++  return { taskId, slotId: taskId, content: taskId, startAt: at(startMin), endAt: at(endMin),
++    score: 0, reasons: [], warnings: [] };
++}
++
++describe('任务优先级评分', () => {
++  it('重要、紧急、真实截止压力分别单调提高优先级，无截止不构造假截止', () => {
++    const low = task('low');
++    const important = task('important');
++    important.candidate.importance = 5;
++    const urgent = task('urgent');
++    urgent.candidate.urgency = 5;
++    const deadline = task('deadline', 30, { latestEnd: at(480) });
++    const input = request([low, important, urgent, deadline]);
++    const { problem } = setup(input);
++    const scores = new Map(problem.tasks.map((t) => [t.input.taskId, scoreTaskPriority(t, input.meta.producedAt)]));
++    expect(scores.get('important')!.score).toBeGreaterThan(scores.get('low')!.score);
++    expect(scores.get('urgent')!.score).toBeGreaterThan(scores.get('low')!.score);
++    expect(scores.get('deadline')!.score).toBeGreaterThan(scores.get('low')!.score);
++    expect(scores.get('low')!.deadlinePressure).toBe(0);
++  });
++  it('多级前置继承重要紧急任务的顺序优先级，但自身候选评分不被篡改', () => {
++    const a = task('a');
++    const b = task('b');
++    const c = task('c', 30, { latestEnd: at(630) });
++    b.candidate.dependencies = [{ targetId: a.candidateId, relation: 'finish_before_start' }];
++    c.candidate.dependencies = [{ targetId: b.taskId, relation: 'finish_before_start' }];
++    c.candidate.importance = 5;
++    c.candidate.urgency = 5;
++    const { priorities } = setup(request([a, b, c]));
++    expect(priorities.get('a')!.orderingCritical).toBe(true);
++    expect(priorities.get('a')!.orderingScore).toBe(priorities.get('c')!.score);
++    expect(priorities.get('a')!.orderingLatestStart).toBe(at(540));
++    expect(priorities.get('a')!.critical).toBe(false);
++    expect(priorities.get('a')!.importanceUrgency).toBe(60);
++  });
++  it('非法重要性/紧急性显式阻断，不悄悄得到有效得分', async () => {
++    const a = task('invalid');
++    a.candidate.importance = 9 as 5;
++    const result = await plan(request([a]));
++    expect(result.slots).toHaveLength(0);
++    expect(result.score).toBe(0);
++    expect(result.violations).toContainEqual(expect.objectContaining({ blocking: true, code: 'condition_unsatisfied' }));
++  });
++});
++
++describe('候选时间六维评分', () => {
++  it('遵循团队 30/20/15/15/10/10 权重，手算与程序一致', () => {
++    const a = task('a', 30, { latestEnd: at(660), preferredStart: at(540) });
++    a.candidate.importance = 5;
++    a.candidate.urgency = 5;
++    const value = score(request([a]), 'a', 540);
++    expect(Object.values(SLOT_WEIGHTS).reduce((sum, weight) => sum + weight, 0)).toBeCloseTo(1);
++    expect(value.components).toEqual({ deadline: 100, priority: 100, energy: 50, preference: 100, travel: 50, history: 50 });
++    expect(value.score).toBeCloseTo(82.5);
++  });
++  it('截止前有足够缓冲的候选优于临近截止，缺少截止仍为中性', () => {
++    const a = task('a', 30, { latestEnd: at(660) });
++    const input = request([a]);
++    expect(score(input, 'a', 540).components.deadline).toBe(100);
++    expect(score(input, 'a', 630).components.deadline).toBe(0);
++    a.candidate.timeWindow = {};
++    expect(score(input, 'a', 630).components.deadline).toBe(50);
++  });
++  it('有效低精力摘要倾向低耗能任务，并按置信度向中性收缩', () => {
++    const a = task('a');
++    const b = task('b');
++    a.candidate.energyDemand = 'low';
++    b.candidate.energyDemand = 'high';
++    const input = request([a, b]);
++    input.personalContext.currentHealth = {
++      level: 'low', fatigueRisk: 'high', confidence: 0.5,
++      sampledAt: at(410), expiresAt: at(700), explanation: [],
++    };
++    expect(score(input, 'a', 540).components.energy).toBe(75);
++    expect(score(input, 'b', 540).components.energy).toBe(35);
++    input.personalContext.currentHealth.confidence = 0;
++    expect(score(input, 'a', 540).components.energy).toBe(50);
++    expect(score(input, 'b', 540).components.energy).toBe(50);
++  });
++  it('过期、未来采样或未覆盖执行时段的健康摘要不能得分', () => {
++    const input = request([task('a')]);
++    const health = input.personalContext.currentHealth = {
++      level: 'good', fatigueRisk: 'low', confidence: 1, sampledAt: at(400), expiresAt: at(560), explanation: [],
++    };
++    expect(score(input, 'a', 540).components.energy).toBe(50);
++    health.expiresAt = at(420);
++    expect(score(input, 'a', 540).components.energy).toBe(50);
++    health.expiresAt = at(700);
++    health.sampledAt = at(430);
++    expect(score(input, 'a', 540).components.energy).toBe(50);
++  });
++  it('合并重叠的专注窗口，部分重合按比例，过期 D 偏好中性', () => {
++    const a = task('a', 60);
++    const input = request([a]);
++    input.personalContext.preferredFocusWindows = [{ startMin: 540, endMin: 570 }, { startMin: 550, endMin: 590 }];
++    expect(score(input, 'a', 520).components.preference).toBeCloseTo(40 / 60 * 100);
++    expect(score(input, 'a', 540).components.preference).toBeCloseTo(50 / 60 * 100);
++    input.personalContext.validUntil = at(420);
++    expect(score(input, 'a', 540).components.preference).toBe(50);
++    a.candidate.timeWindow.preferredStart = at(540);
++    expect(score(input, 'a', 540).components.preference).toBe(100);
++  });
++  it('已确认出行比较到达后的等待时间，缺失路线、历史不伪造数据', () => {
++    const input = request([task('a')]);
++    expect(score(input, 'a', 540).components.travel).toBe(50);
++    expect(score(input, 'a', 540).components.history).toBe(50);
++    input.confirmedTravel.push({ id: 'route', requestId: 'r', userId: input.userId, taskId: 'a',
++      revision: 1, status: 'confirmed', departAt: at(510), arriveAt: at(540), durationMin: 30,
++      mode: 'walk', weatherRisk: 'low', reliability: 1, reasons: [] });
++    expect(score(input, 'a', 540).components.travel).toBe(100);
++    expect(score(input, 'a', 600).components.travel).toBe(50);
++  });
++  it('天气快照不覆盖任务时段产生不确定性扣分和解释', () => {
++    const a = task('a');
++    a.candidate.conditions.weather = ['clear'];
++    const input = request([a]);
++    input.contextSnapshot.weather!.expiresAt = at(570);
++    const covered = score(input, 'a', 540);
++    const uncovered = score(input, 'a', 570);
++    expect(covered.penalty).toBe(0);
++    expect(uncovered.penalty).toBe(2);
++    expect(uncovered.warnings).toContain('天气快照未覆盖完整任务时段，执行前需重新核验');
++  });
++});
++
++describe('方案评分、搜索与硬约束', () => {
++  it('休息间隔不足 15 分钟的长连续工作块软扣分，合格休息重置', () => {
++    expect(scoreCongestion([slot('a', 540, 610), slot('b', 610, 680)])).toBeCloseTo(20 / 30);
++    expect(scoreCongestion([slot('a', 540, 610), slot('b', 625, 695)])).toBe(0);
++    expect(scoreCongestion([slot('a', 0, 1000)])).toBe(8);
++  });
++  it('在容量不足的草稿中优先保留重要紧急任务，而不是用两个低优任务替代', async () => {
++    const high = task('high', 65, { earliestStart: at(540), latestEnd: at(610) });
++    high.candidate.importance = 5;
++    high.candidate.urgency = 5;
++    const a = task('a', 30, { earliestStart: at(540), latestEnd: at(570) });
++    const b = task('b', 30, { earliestStart: at(570), latestEnd: at(600) });
++    const result = await plan(request([a, b, high]));
++    expect(result.slots.map((s) => s.taskId)).toEqual(['high']);
++    expect(result.violations.some((issue) => issue.blocking)).toBe(true);
++    expect(result.score).toBeLessThanOrEqual(34);
++    expect(result.alternatives).toHaveLength(1);
++  });
++  it('优先级再高也无法抵消缺资源，未安排任务降低全局评分', async () => {
++    const high = task('high');
++    high.candidate.importance = 5;
++    high.candidate.urgency = 5;
++    high.candidate.conditions.needsNetwork = true;
++    const input = request([high, task('ok')]);
++    input.contextSnapshot.networkAvailable = false;
++    const result = await plan(input);
++    expect(result.slots.map((s) => s.taskId)).toEqual(['ok']);
++    expect(result.violations).toContainEqual(expect.objectContaining({ code: 'condition_unsatisfied', blocking: true }));
++    expect(result.score).toBe(Math.round(result.slots[0].score / 2));
++  });
++  it('结果及备选的真实评分与重新计算一致，按得分排序、逐项复核硬约束', async () => {
++    const a = task('a', 40, { earliestStart: at(530), preferredStart: at(580), latestEnd: at(690) });
++    const b = task('b', 25, { latestEnd: at(870) });
++    b.candidate.dependencies = [{ targetId: a.taskId, relation: 'finish_before_start', minimumGapMin: 10 }];
++    const input = request([a, b]);
++    input.existingSlots = [{ id: 'class', date, startAt: at(600), endAt: at(630), movable: false }];
++    const { problem, context, priorities } = setup(input);
++    const result = await plan(input);
++    expect(result.violations).toEqual([]);
++    expect(result.alternatives.length).toBeGreaterThanOrEqual(2);
++    expect(result.recommendedAlternativeId).toBe(result.alternatives[0].id);
++    expect(result.score).toBe(result.alternatives[0].score);
++    expect(result.slots).toEqual(result.alternatives[0].slots);
++    for (const alternative of result.alternatives) {
++      expect(checkPlacements(problem, alternative.slots)).toBe(true);
++      const recalculated = scorePlan(alternative.slots, context, priorities);
++      expect(alternative.score).toBe(Math.round(recalculated.score));
++      expect(alternative.slots.map((s) => s.score)).toEqual(recalculated.slots.map((s) => s.score));
++      expect(alternative.slots.every((s) => s.score >= 0 && s.score <= 100)).toBe(true);
++    }
++    expect(result.alternatives.map((a) => a.score)).toEqual([...result.alternatives].map((a) => a.score).sort((x, y) => y - x));
++    expect(new Set(result.alternatives.map((a) => JSON.stringify(a.slots.map((s) => [s.taskId, s.startAt])))).size)
++      .toBe(result.alternatives.length);
++  });
++  it('Beam 保留非最高局部评分的时间分支，避免三种贪心都无法排完的陷阱', async () => {
++    // A 先排 09:00–10:30 时 B 最晚必须 10:20 开始，无解；
++    // A 的最晚开始 10:00 也早于 B，因此最早截止策略同样先排 A。
++    // 将 A 后移到 10:00，B 可先排 09:10–09:40，两项均可完成。
++    const a = task('a', 90, { earliestStart: at(540), preferredStart: at(540), latestEnd: at(690) });
++    a.candidate.importance = 5;
++    a.candidate.urgency = 5;
++    const b = task('b', 30, { earliestStart: at(550), latestEnd: at(650) });
++    const input = request([a, b]);
++    const result = await plan(input);
++    expect(result.violations).toEqual([]);
++    expect(result.slots.map((s) => s.taskId)).toEqual(['b', 'a']);
++    expect(checkPlacements(normalizeProblem(input), result.slots)).toBe(true);
++  });
++  it('同输入完全确定，改变任务数组顺序不会改变时间方案和评分，不修改请求', async () => {
++    const input = request([task('c'), task('b'), task('a')]);
++    const original = structuredClone(input);
++    const first = await plan(input);
++    expect(input).toEqual(original);
++    const second = await plan({ ...input, tasks: [...input.tasks].reverse() });
++    expect(second.slots).toEqual(first.slots);
++    expect(second.alternatives).toEqual(first.alternatives);
++    expect(second.score).toBe(first.score);
++  });
++  it('大于 Beam 搜索阈值时回退多策略贪心，仍复核所有时间约束', async () => {
++    const input = request(Array.from({ length: 19 }, (_, i) => task(`t-${i.toString().padStart(2,'0')}`, 10)));
++    const result = await plan(input);
++    expect(result.slots).toHaveLength(19);
++    expect(result.violations).toEqual([]);
++    expect(checkPlacements(normalizeProblem(input), result.slots)).toBe(true);
++  });
++});
+diff --git a/src/services/planning/engine/CandidateSlotScorer.ts b/src/services/planning/engine/CandidateSlotScorer.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..2828e018d307c603187c39455ace2caf714c7b14
+--- /dev/null
++++ b/src/services/planning/engine/CandidateSlotScorer.ts
+@@ -0,0 +1,120 @@
++import type { PlanningRequest } from '@/domain/contracts';
++import type { NormalizedTask, PlanningProblem } from './constraints';
++import { clamp, scoreTaskPriority } from './TaskPriorityScorer';
++import { mergeBusy, MINUTE, type TimeRange } from './timeRanges';
++
++export const SLOT_WEIGHTS = {
++  deadline: 0.30, priority: 0.20, energy: 0.15,
++  preference: 0.15, travel: 0.10, history: 0.10,
++} as const;
++
++export interface SlotScore {
++  score: number;
++  components: Record<keyof typeof SLOT_WEIGHTS, number>;
++  penalty: number;
++  reasons: string[];
++  warnings: string[];
++}
++
++export interface SlotScoringContext {
++  request: PlanningRequest;
++  problem: PlanningProblem;
++  focus: TimeRange[];
++}
++
++/** 偏好快照到期不拿旧窗口加分；保护性休息仍由硬约束处理。 */
++export function createSlotScoringContext(request: PlanningRequest, problem: PlanningProblem): SlotScoringContext {
++  return { request, problem, focus: request.personalContext.validUntil > request.meta.producedAt
++    ? mergeBusy(problem.focus) : [] };
++}
++
++/**
++ * 只给已经通过硬约束过滤的候选计分。
++ * 评分分项全部为 0–100；无足够证据的分项使用中性 50。
++ */
++export function scoreCandidateSlot(
++  task: NormalizedTask,
++  startAt: number,
++  context: SlotScoringContext,
++  placed: ReadonlyMap<string, TimeRange>,
++): SlotScore {
++  const { request, problem, focus } = context;
++  const candidate = task.input.candidate;
++  const endAt = startAt + task.durationMs;
++  const warnings = [...task.warnings];
++  const reasons: string[] = [];
++  let deadline = 50;
++  if (candidate.timeWindow.latestEnd !== undefined) {
++    const slack = (candidate.timeWindow.latestEnd - endAt) / MINUTE;
++    deadline = clamp(slack / 60 * 100);
++    reasons.push(`截止前剩余 ${Math.floor(slack)} 分钟缓冲`);
++  } else reasons.push('未设置明确截止时间，截止项按中性分处理');
++
++  const priority = scoreTaskPriority(task, request.meta.producedAt).importanceUrgency;
++  reasons.push(`重要性 ${candidate.importance}/5，紧急性 ${candidate.urgency}/5`);
++
++  const health = request.personalContext.currentHealth;
++  const healthValid = health && request.personalContext.validUntil > request.meta.producedAt
++    && health.sampledAt <= request.meta.producedAt && health.expiresAt > request.meta.producedAt
++    && health.expiresAt >= endAt;
++  let energy = 50;
++  if (healthValid && health) {
++    const demand = candidate.energyDemand;
++    const tired = health.level === 'low' || health.fatigueRisk === 'high';
++    // 这只是按摘要做的软偏好，不判断医疗状态，也不预测之后的精力。
++    const fit = tired ? { low: 100, medium: 65, high: 20 }[demand]
++      : health.level === 'good' && health.fatigueRisk === 'low'
++        ? { low: 75, medium: 85, high: 100 }[demand]
++        : { low: 80, medium: 85, high: 70 }[demand];
++    energy = 50 + (fit - 50) * clamp(health.confidence, 0, 1);
++    reasons.push(tired ? '当前有效摘要提示低精力或高疲劳，优先适配低消耗任务'
++      : '按任务耗能与有效个人状态摘要匹配');
++  } else reasons.push('没有覆盖该时间段的有效精力摘要，精力项按中性分处理');
++
++  let preference = 50;
++  if (task.preferredStart !== undefined) {
++    const distance = Math.abs(startAt - task.preferredStart) / MINUTE;
++    preference = clamp(100 * (1 - distance / 120));
++    reasons.push(`与期望开始时间相差 ${Math.round(distance)} 分钟`);
++  } else if (focus.length) {
++    const overlap = focus.reduce((sum, range) =>
++      sum + Math.max(0, Math.min(endAt, range.endAt) - Math.max(startAt, range.startAt)), 0);
++    preference = clamp(100 * overlap / task.durationMs);
++    reasons.push(`与有效专注时段重合 ${Math.round(preference)}%`);
++  } else reasons.push('无有效专注窗口或明确开始偏好，偏好项按中性分处理');
++
++  let travel = 50;
++  if (task.travel) {
++    const wait = Math.max(0, (startAt - task.travel.arriveAt) / MINUTE);
++    // 已确认路线不能重新估算交通成本；仅比较到达后等待时间。
++    travel = clamp(100 * (1 - wait / 120));
++    reasons.push(`已确认出行，到达后等待 ${Math.floor(wait)} 分钟`);
++  } else reasons.push('无已确认出行方案，不推测距离或交通成本');
++
++  // PlanningRequest 尚无任务级历史完成率或已确认节律建议。
++  const history = 50;
++  reasons.push('暂无任务级历史完成数据，历史项按中性分处理');
++  const components = { deadline, priority, energy, preference, travel, history };
++  const requiresWeather = candidate.weatherSensitive
++    || (candidate.conditions.weather?.length && !candidate.conditions.weather.includes('any'));
++  if (requiresWeather && (!request.contextSnapshot.weather
++    || request.contextSnapshot.weather.expiresAt < endAt)) {
++    warnings.push('天气快照未覆盖完整任务时段，执行前需重新核验');
++  }
++
++  // 只有已知目标的位置才参与相邻偏好；完整方案评价时会重新计算。
++  let adjacencyPenalty = 0;
++  for (const dep of task.dependencies) {
++    const target = placed.get(dep.targetId) ?? problem.existingByTask.get(dep.targetId);
++    if (dep.relation === 'prefer_adjacent' && target) {
++      const gap = Math.abs(startAt - target.endAt - dep.gapMs) / MINUTE;
++      adjacencyPenalty += Math.min(8, gap / 10);
++      reasons.push(`与关联任务的期望间隔相差 ${Math.round(gap)} 分钟`);
++    }
++  }
++  const uncertaintyPenalty = Math.min(6, new Set(warnings).size * 2);
++  const penalty = Math.min(8, adjacencyPenalty) + uncertaintyPenalty;
++  const total = (Object.keys(SLOT_WEIGHTS) as Array<keyof typeof SLOT_WEIGHTS>)
++    .reduce((sum, key) => sum + components[key] * SLOT_WEIGHTS[key], 0);
++  return { score: clamp(total - penalty), components, penalty, reasons, warnings: [...new Set(warnings)] };
++}
+diff --git a/src/services/planning/engine/PlanScorer.ts b/src/services/planning/engine/PlanScorer.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..005ce0e24b45bba3bccf768d5c0bb6a1e6d3029e
+--- /dev/null
++++ b/src/services/planning/engine/PlanScorer.ts
+@@ -0,0 +1,67 @@
++import type { PlannedTaskSlot } from '@/domain/contracts';
++import { scoreCandidateSlot, type SlotScoringContext } from './CandidateSlotScorer';
++import { clamp, type OrderingPriority } from './TaskPriorityScorer';
++import { MINUTE } from './timeRanges';
++
++export interface PlanEvaluation {
++  score: number;
++  slots: PlannedTaskSlot[];
++  criticalCount: number;
++  taskCount: number;
++  prioritySum: number;
++  congestionPenalty: number;
++}
++
++/** 相邻新任务间不足 15 分钟时视为连续工作块，连续超 120 分钟产生软扣分。 */
++export function scoreCongestion(slots: readonly PlannedTaskSlot[]): number {
++  const ordered = [...slots].sort((a, b) => a.startAt - b.startAt);
++  let endAt = -Infinity;
++  let work = 0;
++  let penalty = 0;
++  for (const slot of ordered) {
++    if (slot.startAt - endAt >= 15 * MINUTE) {
++      penalty += Math.max(0, work - 120) / 30;
++      work = 0;
++    }
++    work += (slot.endAt - slot.startAt) / MINUTE;
++    endAt = slot.endAt;
++  }
++  return Math.min(8, penalty + Math.max(0, work - 120) / 30);
++}
++
++export function scorePlan(
++  slots: readonly PlannedTaskSlot[],
++  context: SlotScoringContext,
++  priorities: ReadonlyMap<string, OrderingPriority>,
++): PlanEvaluation {
++  const byTask = new Map(context.problem.tasks.map((task) => [task.input.taskId, task]));
++  const placed = new Map(slots.map((slot) => [slot.taskId, slot]));
++  let sum = 0;
++  let criticalCount = 0;
++  // 使用 taskId 顺序求和，避免相同任务集合因浮点加法顺序产生微小差异，
++  // 导致完整方案错误地用排序分越过实际综合分。
++  const prioritySum = [...slots].sort((a, b) => a.taskId.localeCompare(b.taskId))
++    .reduce((total, slot) => total + priorities.get(slot.taskId)!.score, 0);
++  const scored = [...slots].sort((a, b) => a.startAt - b.startAt || a.taskId.localeCompare(b.taskId)).map((slot) => {
++    const task = byTask.get(slot.taskId)!;
++    const priority = priorities.get(slot.taskId)!;
++    const evaluation = scoreCandidateSlot(task, slot.startAt, context, placed);
++    sum += evaluation.score;
++    criticalCount += Number(priority.critical);
++    // 每次重新生成理由，确保整体延后或更换方案不会残留旧分数和旧解释。
++    const reasons = ['已通过时间窗口、固定占用、必要资源及依赖约束检查', ...evaluation.reasons];
++    if (context.problem.recoveryMs) reasons.push('任务之间预留 15 分钟恢复时间');
++    return { ...slot, score: Math.round(evaluation.score), reasons, warnings: evaluation.warnings };
++  });
++  const congestionPenalty = scoreCongestion(scored);
++  // 未安排的任务记 0 分（含已在规范化阶段阻断的任务），避免部分计划虚高。
++  const score = context.request.tasks.length
++    ? clamp(sum / context.request.tasks.length - congestionPenalty) : 0;
++  return { score, slots: scored, criticalCount, taskCount: slots.length, prioritySum, congestionPenalty };
++}
++
++/** 硬约束在调用方检查；部分草稿先保留重要紧急任务，再比覆盖、优先级和质量。 */
++export function compareEvaluations(a: PlanEvaluation, b: PlanEvaluation): number {
++  return b.criticalCount - a.criticalCount || b.taskCount - a.taskCount
++    || b.prioritySum - a.prioritySum || b.score - a.score;
++}
+diff --git a/src/services/planning/engine/TaskPriorityScorer.ts b/src/services/planning/engine/TaskPriorityScorer.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..b84683b5787ca61d73160b6b6b39c26c87927ec4
+--- /dev/null
++++ b/src/services/planning/engine/TaskPriorityScorer.ts
+@@ -0,0 +1,80 @@
++import type { NormalizedTask } from './constraints';
++import { MINUTE } from './timeRanges';
++
++export function clamp(value: number, min = 0, max = 100): number {
++  return Number.isFinite(value) ? Math.max(min, Math.min(max, value)) : min;
++}
++
++export interface TaskPriority {
++  /** 本任务重要性、紧急性（候选评分使用，不重复计入截止压力）。 */
++  importanceUrgency: number;
++  /** 任务本身的排序分。 */
++  score: number;
++  /** 紧迫且重要的任务在不完整方案中优先保护。 */
++  critical: boolean;
++  deadlinePressure: number;
++}
++
++export function scoreTaskPriority(task: NormalizedTask, now: number): TaskPriority {
++  const candidate = task.input.candidate;
++  const importance = clamp(candidate.importance, 1, 5);
++  const urgency = clamp(candidate.urgency, 1, 5);
++  const explicitDeadline = candidate.timeWindow.latestEnd;
++  // 只使用真实截止时间，不把当天 23:59 的技术边界当成截止时间。
++  const slack = explicitDeadline === undefined ? Infinity
++    : (explicitDeadline - Math.max(now, task.interval.startAt) - task.durationMs) / MINUTE;
++  const deadlinePressure = explicitDeadline === undefined ? 0 : clamp(100 * (1 - slack / 240));
++  return {
++    importanceUrgency: (importance * 0.55 + urgency * 0.45) * 20,
++    score: importance * 9 + urgency * 7 + deadlinePressure * 0.2,
++    critical: importance >= 4 && urgency >= 4,
++    deadlinePressure,
++  };
++}
++
++export interface OrderingPriority extends TaskPriority {
++  orderingScore: number;
++  orderingCritical: boolean;
++  /** 最晚开始提示：仅用于遍历顺序，不修改原硬约束。 */
++  orderingLatestStart: number;
++}
++
++/** 前置任务继承后继的紧迫性，避免低优先级前置阻塞重要任务。 */
++export function buildPriorities(tasks: readonly NormalizedTask[], now: number): Map<string, OrderingPriority> {
++  const byId = new Map(tasks.map((task) => [task.input.taskId, task]));
++  const priorities = new Map(tasks.map((task) => {
++    const own = scoreTaskPriority(task, now);
++    return [task.input.taskId, {
++      ...own, orderingScore: own.score, orderingCritical: own.critical,
++      orderingLatestStart: task.interval.endAt - task.durationMs,
++    }];
++  }));
++  // 至多 N-1 轮传播，循环依赖仍由约束求解器阻断，避免无限迭代。
++  for (let pass = 1; pass < tasks.length; pass++) {
++    let changed = false;
++    for (const item of tasks) {
++      const next = priorities.get(item.input.taskId)!;
++      for (const dep of item.dependencies) {
++        if (dep.relation !== 'finish_before_start') continue;
++        const previous = priorities.get(dep.targetId);
++        if (!previous) continue;
++        const predecessor = byId.get(dep.targetId)!;
++        const latest = next.orderingLatestStart - dep.gapMs - predecessor.durationMs;
++        if (next.orderingScore > previous.orderingScore) {
++          previous.orderingScore = next.orderingScore;
++          changed = true;
++        }
++        if (next.orderingCritical && !previous.orderingCritical) {
++          previous.orderingCritical = true;
++          changed = true;
++        }
++        if (latest < previous.orderingLatestStart) {
++          previous.orderingLatestStart = latest;
++          changed = true;
++        }
++      }
++    }
++    if (!changed) break;
++  }
++  return priorities;
++}
+diff --git a/src/services/planning/engine/baselineSolver.ts b/src/services/planning/engine/baselineSolver.ts
+index d912bf132e6ce1435204935f6b0f55fc846066dd..f28e77222d7f151b462bccf5cd006df5c7a49e72 100644
+--- a/src/services/planning/engine/baselineSolver.ts
++++ b/src/services/planning/engine/baselineSolver.ts
+@@ -1,123 +1,153 @@
+-import type { ConstraintViolation, PlannedTaskSlot } from '@/domain/contracts';
++import type { ConstraintViolation, PlannedTaskSlot, PlanningRequest } from '@/domain/contracts';
+ import { blocking, type NormalizedTask, type PlanningProblem } from './constraints';
+-import { candidateStarts, MINUTE, overlaps, type TimeRange } from './timeRanges';
++import { candidateStarts, MINUTE, overlaps } from './timeRanges';
++import { buildPriorities, type OrderingPriority } from './TaskPriorityScorer';
++import { createSlotScoringContext, scoreCandidateSlot, type SlotScoringContext } from './CandidateSlotScorer';
++import { compareEvaluations, scorePlan, type PlanEvaluation } from './PlanScorer';
+ 
+ type Placement = PlannedTaskSlot;
+-type Mode = 'preferred' | 'deadline' | 'early';
+-interface Solution {
+-  slots: Placement[];
++type Mode = 'preferred' | 'deadline' | 'early' | 'beam';
++interface Solution extends PlanEvaluation {
+   violations: ConstraintViolation[];
+-  preference: number;
+ }
+ 
+-function priority(task: NormalizedTask): number {
+-  return task.input.candidate.urgency * 5 + task.input.candidate.importance;
++interface SearchState {
++  pending: NormalizedTask[];
++  violations: ConstraintViolation[];
++  blocked: Set<string>;
++  placed: Map<string, Placement>;
+ }
+ 
+-function preferencePenalty(task: NormalizedTask, start: number, problem: PlanningProblem,
+-  placed: Map<string, TimeRange>): number {
+-  let cost = 0;
+-  if (task.preferredStart !== undefined) cost += Math.abs(start - task.preferredStart) / MINUTE;
+-  else if (problem.focus.length && !problem.focus.some((range) => start >= range.startAt
+-    && start + task.durationMs <= range.endAt)) cost += 30;
+-  for (const dep of task.dependencies) {
+-    const target = placed.get(dep.targetId) ?? problem.existingByTask.get(dep.targetId);
+-    if (dep.relation === 'prefer_adjacent' && target) {
+-      cost += Math.abs(start - target.endAt - dep.gapMs) / MINUTE;
+-    }
+-  }
+-  return cost;
+-}
++const BEAM_WIDTH = 6;
++const BEAM_TASK_LIMIT = 18;
+ 
+-/** 优先级仅决定遍历顺序；硬约束永远不允许用得分抵消。 */
+-function compareTasks(a: NormalizedTask, b: NormalizedTask, mode: Mode): number {
+-  const deadline = (a.interval.endAt - a.durationMs) - (b.interval.endAt - b.durationMs);
+-  const rank = priority(b) - priority(a);
++function compareTasks(a: NormalizedTask, b: NormalizedTask, mode: Mode, priorities: ReadonlyMap<string, OrderingPriority>): number {
++  const pa = priorities.get(a.input.taskId)!;
++  const pb = priorities.get(b.input.taskId)!;
++  const deadline = pa.orderingLatestStart - pb.orderingLatestStart;
++  const rank = Number(pb.orderingCritical) - Number(pa.orderingCritical) || pb.orderingScore - pa.orderingScore;
+   return (mode === 'deadline' ? deadline || rank : rank || deadline)
+     || a.input.taskId.localeCompare(b.input.taskId);
+ }
+ 
+-function solve(problem: PlanningProblem, mode: Mode): Solution {
+-  const pending = [...problem.tasks].sort((a, b) => compareTasks(a, b, mode));
+-  const violations = [...problem.violations];
+-  const blocked = new Set(violations.filter((issue) => issue.blocking).flatMap((issue) => issue.taskIds));
+-  const placed = new Map<string, Placement>();
+-  let preference = 0;
+-  while (pending.length) {
+-    // 先处理入度为 0 的任务（或已知不可能满足的前置任务），不能按分数跳过前置约束。
+-    const index = pending.findIndex((task) => blocked.has(task.input.taskId)
+-      || task.dependencies.filter((dep) => dep.relation === 'finish_before_start').every((dep) =>
+-        placed.has(dep.targetId) || problem.existingByTask.has(dep.targetId) || blocked.has(dep.targetId)));
+-    if (index < 0) {
+-      // 剩余节点可能是环，也可能被环阻塞；不能误称每个节点都直接参与循环。
+-      violations.push(blocking('dependency_violation', pending.map((task) => task.input.taskId),
+-        '前置依赖存在循环或受循环阻塞，无法继续排程'));
+-      break;
+-    }
+-    const [task] = pending.splice(index, 1);
+-    const { input } = task;
+-    if (blocked.has(input.taskId)) continue;
+-    let earliest = task.interval.startAt;
+-    let invalidDep = false;
+-    const anchors = [...problem.focus.map((range) => range.startAt)];
+-    if (task.preferredStart !== undefined) anchors.push(task.preferredStart);
+-    for (const dep of task.dependencies) {
+-      const predecessor = placed.get(dep.targetId) ?? problem.existingByTask.get(dep.targetId);
+-      if (dep.relation === 'finish_before_start') {
+-        if (!predecessor || blocked.has(dep.targetId)) {
+-          violations.push(blocking('dependency_violation', [input.taskId], `前置任务 ${dep.targetId} 未能安排`));
+-          invalidDep = true;
+-        } else earliest = Math.max(earliest, predecessor.endAt + dep.gapMs);
+-      } else if (predecessor) anchors.push(predecessor.endAt + dep.gapMs);
+-    }
+-    if (invalidDep) {
+-      blocked.add(input.taskId);
+-      continue;
+-    }
+-    // 双向扩展已排任务，保证后插入到其前面的任务也有恢复间隔。
+-    const busy = [...problem.fixedBusy, ...[...placed.values()].map((slot) => ({
+-      startAt: slot.startAt - problem.recoveryMs,
+-      endAt: slot.endAt + problem.recoveryMs,
+-    }))];
+-    const candidates = candidateStarts({ startAt: earliest, endAt: task.interval.endAt },
+-      task.durationMs, busy, anchors);
+-    if (mode === 'preferred') candidates.sort((a, b) =>
+-      preferencePenalty(task, a, problem, placed) - preferencePenalty(task, b, problem, placed) || a - b);
+-    const startAt = candidates[0];
+-    if (startAt === undefined) {
+-      violations.push(blocking('deadline_risk', [input.taskId], '满足依赖、既有日程和休息约束的可用时间不足'));
+-      blocked.add(input.taskId);
+-      continue;
+-    }
++function initialState(problem: PlanningProblem, mode: Mode, priorities: ReadonlyMap<string, OrderingPriority>): SearchState {
++  return {
++    pending: [...problem.tasks].sort((a, b) => compareTasks(a, b, mode, priorities)),
++    violations: [...problem.violations],
++    blocked: new Set(problem.violations.filter((issue) => issue.blocking).flatMap((issue) => issue.taskIds)),
++    placed: new Map(),
++  };
++}
++
++function failure(state: SearchState, task: NormalizedTask, code: ConstraintViolation['code'], message: string): SearchState {
++  return { ...state,
++    violations: [...state.violations, blocking(code, [task.input.taskId], message)],
++    blocked: new Set([...state.blocked, task.input.taskId]),
++  };
++}
++
++/** 先按依赖就绪度选择任务，再生成通过基础硬约束的候选时间。 */
++function advance(state: SearchState, context: SlotScoringContext, mode: Mode): SearchState[] {
++  if (!state.pending.length) return [state];
++  const { problem } = context;
++  const index = state.pending.findIndex((task) => state.blocked.has(task.input.taskId)
++    || task.dependencies.filter((dep) => dep.relation === 'finish_before_start').every((dep) =>
++      state.placed.has(dep.targetId) || problem.existingByTask.has(dep.targetId) || state.blocked.has(dep.targetId)));
++  if (index < 0) {
++    return [{ ...state, pending: [], violations: [...state.violations,
++      blocking('dependency_violation', state.pending.map((task) => task.input.taskId),
++        '前置依赖存在循环或受循环阻塞，无法继续排程')] }];
++  }
++  const task = state.pending[index];
++  const next = { ...state, pending: state.pending.filter((_, i) => i !== index) };
++  const { input } = task;
++  if (next.blocked.has(input.taskId)) return [next];
++  let earliest = task.interval.startAt;
++  const anchors = [...context.focus.map((range) => range.startAt)];
++  if (task.preferredStart !== undefined) anchors.push(task.preferredStart);
++  for (const dep of task.dependencies) {
++    const predecessor = next.placed.get(dep.targetId) ?? problem.existingByTask.get(dep.targetId);
++    if (dep.relation === 'finish_before_start') {
++      if (!predecessor || next.blocked.has(dep.targetId)) {
++        return [failure(next, task, 'dependency_violation', `前置任务 ${dep.targetId} 未能安排`)];
++      }
++      earliest = Math.max(earliest, predecessor.endAt + dep.gapMs);
++    } else if (predecessor) anchors.push(predecessor.endAt + dep.gapMs);
++  }
++  // 双向扩展已排任务，后插入到其前面的任务也必须保持恢复间隔。
++  const busy = [...problem.fixedBusy, ...[...next.placed.values()].map((slot) => ({
++    startAt: slot.startAt - problem.recoveryMs,
++    endAt: slot.endAt + problem.recoveryMs,
++  }))];
++  const candidates = candidateStarts({ startAt: earliest, endAt: task.interval.endAt },
++    task.durationMs, busy, anchors);
++  if (!candidates.length) {
++    return [failure(next, task, 'deadline_risk', '满足依赖、既有日程和休息约束的可用时间不足')];
++  }
++  let starts = [candidates[0]];
++  if (mode === 'preferred' || mode === 'beam') {
++    const ranked = candidates.map((start) => ({
++      start, score: scoreCandidateSlot(task, start, context, next.placed).score,
++    })).sort((a, b) => b.score - a.score || a.start - b.start);
++    starts = mode === 'preferred' ? [ranked[0].start]
++      // 在高分候选之外保留首尾候选，避免只探索相近时段。
++      : [...new Set([...ranked.slice(0, 3).map((item) => item.start), candidates[0], candidates[candidates.length - 1]])];
++  }
++  return starts.map((startAt) => {
++    const placed = new Map(next.placed);
+     const candidate = input.candidate;
+-    const warnings = [...task.warnings];
+-    const reasons = ['避开已有日程和保护性休息时段', '满足必要资源、当前可核验条件和时间边界'];
+-    if (task.dependencies.some((dep) => dep.relation === 'finish_before_start')) reasons.push('满足前置任务和最小间隔约束');
+-    if (task.travel) reasons.push('已预留确认的出行时间，任务不早于到达时刻');
+-    if (problem.recoveryMs) reasons.push('任务之间预留 15 分钟恢复时间');
+-    const endAt = startAt + task.durationMs;
+-    preference += preferencePenalty(task, startAt, problem, placed);
+     placed.set(input.taskId, {
+-      slotId: input.taskId, // 内部临时标识，输出阶段由 ID 工厂替换
++      slotId: input.taskId, // 输出阶段由 ID 工厂替换
+       taskId: input.taskId,
+       content: candidate.title,
+       sectionId: 'study',
+       startAt,
+-      endAt,
++      endAt: startAt + task.durationMs,
+       location: candidate.location,
+       travelProposalId: task.travel?.id,
+-      score: 80 + candidate.importance + candidate.urgency,
+-      reasons,
+-      warnings,
++      score: 0, reasons: [], warnings: [],
+     });
+-  }
+-  return { slots: [...placed.values()].sort((a, b) => a.startAt - b.startAt || a.taskId.localeCompare(b.taskId)), violations, preference };
++    return { ...next, placed };
++  });
+ }
+ 
+ function signature(slots: readonly Placement[]): string {
+   return JSON.stringify(slots.map((slot) => [slot.taskId, slot.startAt, slot.endAt]));
+ }
+ 
++function evaluateState(state: SearchState, context: SlotScoringContext, priorities: ReadonlyMap<string, OrderingPriority>): Solution {
++  return { ...scorePlan([...state.placed.values()], context, priorities), violations: state.violations };
++}
++
++function compareSolutions(a: Solution, b: Solution): number {
++  const comparison = compareEvaluations(a, b) || a.violations.length - b.violations.length;
++  if (comparison) return comparison;
++  // 分数相同优先安排更早的时间；确定性排序，不依赖输入数组顺序。
++  for (let i = 0; i < Math.min(a.slots.length, b.slots.length); i++) {
++    const order = a.slots[i].startAt - b.slots[i].startAt
++      || a.slots[i].taskId.localeCompare(b.slots[i].taskId);
++    if (order) return order;
++  }
++  return 0;
++}
++
++function solveMode(problem: PlanningProblem, mode: Mode, context: SlotScoringContext,
++  priorities: ReadonlyMap<string, OrderingPriority>): Solution[] {
++  let states = [initialState(problem, mode, priorities)];
++  while (states.some((state) => state.pending.length)) {
++    const expanded = states.flatMap((state) => advance(state, context, mode));
++    if (mode !== 'beam') {
++      states = expanded;
++      continue;
++    }
++    // 每个候选在当轮重新计算综合分（含双向已知关联和连续安排扣分）。
++    const ranked = expanded.map((state) => ({ state, value: evaluateState(state, context, priorities) }))
++      .sort((a, b) => compareSolutions(a.value, b.value));
++    states = ranked.slice(0, BEAM_WIDTH).map((item) => item.state);
++  }
++  return states.map((state) => evaluateState(state, context, priorities));
++}
++
+ /** 独立复核完整方案与备选：窗口、占用、恢复、依赖、时长。 */
+ export function checkPlacements(problem: PlanningProblem, slots: readonly Placement[]): boolean {
+   const map = new Map(slots.map((slot) => [slot.taskId, slot]));
+@@ -141,35 +171,41 @@ export function checkPlacements(problem: PlanningProblem, slots: readonly Placem
+   return true;
+ }
+ 
+-/** 有界、多策略贪心：先尽可能完整，再考虑优先级和偏好；非全局最优保证。 */
+-export function solveBaseline(problem: PlanningProblem): { primary: Solution; variants: Placement[][] } {
+-  const solutions = (['preferred', 'deadline', 'early'] as const).map((mode) => solve(problem, mode))
+-    .filter((solution) => checkPlacements(problem, solution.slots));
+-  const rank = (solution: Solution) => solution.slots.reduce((sum, slot) =>
+-    sum + priority(problem.tasks.find((task) => task.input.taskId === slot.taskId)!), 0);
+-  solutions.sort((a, b) => b.slots.length - a.slots.length || rank(b) - rank(a)
+-    || a.preference - b.preference || a.violations.length - b.violations.length);
+-  const primary = solutions[0] ?? {
+-    slots: [], preference: 0,
+-    violations: [...problem.violations, blocking('time_conflict', problem.tasks.map((task) => task.input.taskId), '内部方案复核未通过')],
++/** 多策略贪心 + 有界候选时间 Beam Search；保留基线回退，不保证全局最优。 */
++export function solveBaseline(problem: PlanningProblem, request: PlanningRequest): {
++  primary: Solution; variants: Solution[];
++} {
++  const context = createSlotScoringContext(request, problem);
++  const priorities = buildPriorities(problem.tasks, request.meta.producedAt);
++  const modes: Mode[] = ['preferred', 'deadline', 'early'];
++  if (problem.tasks.length <= BEAM_TASK_LIMIT) modes.push('beam');
++  const solutions = modes.flatMap((mode) => solveMode(problem, mode, context, priorities))
++    .filter((solution) => checkPlacements(problem, solution.slots))
++    .sort(compareSolutions);
++  const initial = solutions[0] ?? {
++    ...scorePlan([], context, priorities),
++    violations: [...problem.violations,
++      blocking('time_conflict', problem.tasks.map((task) => task.input.taskId), '内部方案复核未通过')],
+   };
+-  if (primary.slots.length === 0) return { primary, variants: [] };
+-  const variants = [primary.slots];
+-  // 部分排程用于解释失败原因，不为阻断性草稿生成可误解的其他备选。
+-  if (primary.violations.some((item) => item.blocking)) return { primary, variants };
+-  const shifted = primary.slots.map((slot) => ({
++  if (!initial.slots.length) return { primary: initial, variants: [] };
++  // 有阻断性的草稿不能正式提交，不提供可误解的备选。
++  if (initial.violations.some((item) => item.blocking)) return { primary: initial, variants: [initial] };
++  const shifted = initial.slots.map((slot) => ({
+     ...slot, startAt: slot.startAt + 30 * MINUTE, endAt: slot.endAt + 30 * MINUTE,
+-    reasons: [...slot.reasons, '整体后移 30 分钟，留出额外准备时间'],
+   }));
+-  const seen = new Set([signature(primary.slots)]);
+-  for (const slots of [...solutions.slice(1).filter((item) => !item.violations.some((v) => v.blocking)).map((item) => item.slots), shifted]) {
+-    if (slots.length !== primary.slots.length || !checkPlacements(problem, slots)) continue;
+-    const key = signature(slots);
++  const full = solutions.filter((solution) => !solution.violations.some((item) => item.blocking)
++    && solution.slots.length === initial.slots.length);
++  if (checkPlacements(problem, shifted)) full.push({ ...scorePlan(shifted, context, priorities), violations: [] });
++  // 推荐与备选都重新计分并按真实方案质量排序。
++  const seen = new Set<string>();
++  const variants: Solution[] = [];
++  for (const solution of full.sort(compareSolutions)) {
++    const key = signature(solution.slots);
+     if (!seen.has(key)) {
+-      variants.push(slots);
+       seen.add(key);
++      variants.push(solution);
+     }
+     if (variants.length === 3) break;
+   }
+-  return { primary, variants };
++  return { primary: variants[0] ?? initial, variants };
+ }
+diff --git a/src/services/planning/engine/constraints.ts b/src/services/planning/engine/constraints.ts
+index 36ca9020f63f538ed9269bd1176fa2d85a16cb44..b81d73f7a9e3217054918aef392ed4f541a5d7e9 100644
+--- a/src/services/planning/engine/constraints.ts
++++ b/src/services/planning/engine/constraints.ts
+@@ -159,6 +159,10 @@ export function normalizeProblem(request: PlanningRequest): PlanningProblem {
+   for (const input of request.tasks) {
+     const task = input.candidate;
+     const issues = checkConditions(request, input);
++    if (![task.importance, task.urgency].every((value) => Number.isInteger(value) && value >= 1 && value <= 5)
++      || !['low', 'medium', 'high'].includes(task.energyDemand)) {
++      issues.push(blocking('condition_unsatisfied', [input.taskId], '任务重要性、紧急性或耗能等级无效，请确认任务信息'));
++    }
+     const duration = task.expectedDurationMin;
+     if (duration === undefined || !Number.isInteger(duration) || duration <= 0) {
+       issues.push(blocking('condition_unsatisfied', [input.taskId], '缺少有效预计时长，请补充正整数分钟数'));

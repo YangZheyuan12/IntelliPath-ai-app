@@ -2,7 +2,8 @@ import 'fake-indexeddb/auto';
 import { describe, expect, it } from 'vitest';
 import Dexie from 'dexie';
 import { AppDatabase } from '@/repositories/db/DexieDatabase';
-import { DB_VERSION } from '@/repositories/db/schema';
+import { DB_VERSION, STORES } from '@/repositories/db/schema';
+import { confirmedTaskCandidateFixture } from '@/domain/contracts/__fixtures__';
 import { makeInspiration, makeSlot } from '@/services/__tests__/fixtures';
 
 /**
@@ -88,16 +89,37 @@ async function makeV4(): Promise<string> {
   return name;
 }
 
-describe('Dexie v1 → v12 迁移', () => {
-  it('当前 schema 版本号是 12', () => {
-    expect(DB_VERSION).toBe(12);
+describe('Dexie v1 → v13 迁移', () => {
+  it('当前 schema 版本号是 13', () => {
+    expect(DB_VERSION).toBe(13);
+  });
+
+  it('v12 → v13 新增计划表，同时保留 A/D 及已有时间轴', async () => {
+    const name = `migration-v12-${counter++}`;
+    const legacy = new Dexie(name);
+    const stores = Object.fromEntries(Object.entries(STORES).filter(([key]) => key !== 'planningRecords'));
+    legacy.version(12).stores(stores);
+    await legacy.open();
+    await legacy.table('timeSlots').put(makeSlot({ id: 'legacy-slot', date: '2027-01-15' }));
+    await legacy.table('taskCandidates').put(confirmedTaskCandidateFixture);
+    await legacy.table('executionRecords').put({ id: 'legacy-execution', sourceEventId: 'legacy-event' });
+    legacy.close();
+    const db = new AppDatabase(name);
+    try {
+      await db.open();
+      expect(db.verno).toBe(13);
+      expect(await db.planningRecords.count()).toBe(0);
+      expect(await db.timeSlots.get('legacy-slot')).toBeDefined();
+      expect(await db.taskCandidates.get(confirmedTaskCandidateFixture.id)).toEqual(confirmedTaskCandidateFixture);
+      expect(await db.executionRecords.get('legacy-execution')).toBeDefined();
+    } finally { db.close(); await db.delete(); }
   });
 
   it('v1 的三个老表（items / tasks / days）数据全部保留', async () => {
     const db = new AppDatabase(await makeV1());
     await db.open();
 
-    expect(db.verno).toBe(12);
+    expect(db.verno).toBe(13);
 
     const items = await db.items.toArray();
     const tasks = await db.tasks.toArray();
@@ -152,11 +174,11 @@ describe('Dexie v1 → v12 迁移', () => {
     db.close();
   });
 
-  it('全新安装（无老库）直接用当前版本建库，十八张表齐全', async () => {
+  it('全新安装（无老库）直接用当前版本建库，十九张表齐全', async () => {
     const db = new AppDatabase(`fresh-install-${counter++}`);
     await db.open();
 
-    expect(db.verno).toBe(12);
+    expect(db.verno).toBe(13);
     expect(db.tables.map((table) => table.name).sort()).toEqual([
       'account',
       'aiAnalyses',
@@ -168,6 +190,7 @@ describe('Dexie v1 → v12 迁移', () => {
       'itemImages',
       'items',
       'pinCompletions',
+      'planningRecords',
       'routineCompletions',
       'routines',
       'selfStatus',
@@ -190,7 +213,7 @@ describe('Dexie v1 → v12 迁移', () => {
     const db = new AppDatabase(await makeV4());
     await db.open();
 
-    expect(db.verno).toBe(12);
+    expect(db.verno).toBe(13);
     expect(db.tables.map((table) => table.name)).toContain('taskImages');
 
     const images = await db.itemImages.toArray();
@@ -219,7 +242,7 @@ describe('Dexie v1 → v12 迁移', () => {
     const db = new AppDatabase(await makeV4());
     await db.open();
 
-    expect(db.verno).toBe(12);
+    expect(db.verno).toBe(13);
     expect(db.tables.map((table) => table.name)).toContain('syncMeta');
 
     await db.syncMeta.put({

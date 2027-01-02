@@ -12,6 +12,7 @@ import type {
   PersonalContextProvider,
   PlanCommittedEvent,
   PlanProposal,
+  PlanningRequest,
   ReminderPayload,
   ReminderExecutorPort,
   ReminderRegistration,
@@ -42,6 +43,7 @@ export interface PlannedLoopResult {
   candidate: ConfirmedTaskCandidate;
   taskId: string;
   proposal: PlanProposal;
+  planningRequest: PlanningRequest;
 }
 
 export interface CommittedLoopResult extends PlannedLoopResult {
@@ -142,17 +144,17 @@ export class ShortestLoopService {
       planId: slot.planId,
       revision: slot.sourcePlanRevision,
       date: slot.date,
-      startAt: localMinuteToUnix(input.date, slot.startMin, input.timeZone),
+      startAt: localMinuteToUnix(slot.date, slot.startMin, slot.timeZone ?? input.timeZone),
       endAt: localMinuteToUnix(
-        input.date,
+        slot.date,
         slot.endMin > slot.startMin ? slot.endMin : slot.startMin + 30,
-        input.timeZone,
+        slot.timeZone ?? input.timeZone,
       ),
       movable: true,
     }));
     const taskId = this.deps.newId('task');
     const { evidence, ...candidateSnapshot } = candidate;
-    const proposal = await this.deps.planning.propose({
+    const planningRequest: PlanningRequest = {
       meta: planningMeta,
       userId: input.userId,
       date: input.date,
@@ -168,8 +170,9 @@ export class ShortestLoopService {
       personalContext,
       contextSnapshot,
       confirmedTravel: [],
-    });
-    return { candidate, taskId, proposal };
+    };
+    const proposal = await this.deps.planning.propose(planningRequest);
+    return { candidate, taskId, proposal, planningRequest };
   }
 
   async commitPlan(
@@ -196,19 +199,29 @@ export class ShortestLoopService {
     });
     const reminderRegistrations: ReminderRegistration[] = [];
     for (const payload of result.reminderPayloads) {
-      const registration = unwrap(await this.deps.reminderExecutor.execute({
-        type: 'schedule',
-        meta: {
-          ...this.deps.createMeta('B', commitMeta.correlationId),
-          idempotencyKey: `schedule-reminder:${payload.reminderId}:${payload.planRevision}`,
-        },
-        expectedPlanRevision: payload.planRevision,
-        payload,
-      }));
-      reminderRegistrations.push(registration);
+      try {
+        const registration = unwrap(await this.deps.reminderExecutor.execute({
+          type: 'schedule',
+          meta: {
+            ...this.deps.createMeta('B', commitMeta.correlationId),
+            idempotencyKey: `schedule-reminder:${payload.reminderId}:${payload.planRevision}`,
+          },
+          expectedPlanRevision: payload.planRevision,
+          payload,
+        }));
+        reminderRegistrations.push(registration);
+      } catch {
+        // B 已原子确认计划，C 的外部提醒失败不能让页面误报保存失败。
+        // 稳定的 reminderId / payload 已保存在回执中，可用同一命令重试。
+        reminderRegistrations.push({
+          reminderId: payload.reminderId, status: 'degraded', degradedReason: 'unknown',
+          warnings: ['计划已保存，但提醒注册失败，请稍后重试'],
+        });
+      }
     }
     return {
       ...planned,
+      proposal: result.event.plan,
       committed: result.event,
       timeSlots: result.timeSlots,
       reminderRegistrations,

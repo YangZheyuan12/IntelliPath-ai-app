@@ -1,0 +1,960 @@
+diff --git a/docs/B-PLANNING-BASELINE.md b/docs/B-PLANNING-BASELINE.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..3aaf56fdd1c38d793c36db481a215324fc2f0b6a
+--- /dev/null
++++ b/docs/B-PLANNING-BASELINE.md
+@@ -0,0 +1,62 @@
++# B 模块 · 阶段一：约束排程基线
++
++基于 feat/frontend-four-tabs 的 `226e58f7f4a0e248ba0d542ac60ffbe6af21af78`。
++
++## 模块边界
++
++`PlanningService.propose(PlanningRequest): Promise<PlanProposal>`、`PlanningEngine`、
++公共契约 v1.1.0 与 bootstrap 注入保持不变。仅消费契约 DTO，不读 A/C/D 的真实服务、
++平台 API、UI 或数据库。基础排程只生成草稿，不落库；重排目前仍是原有占位实现。
++
++```text
++PlanningService（已确认、用户、契约和环境快照守卫）
++ └─ MvpPlanningEngine.propose
++    ├─ engine/constraints.ts      校验、规范化、依赖 ID 转换、固定占用区间
++    ├─ engine/timeRanges.ts      半开区间合并、反向求空闲、枚举候选
++    ├─ engine/baselineSolver.ts  前置依赖驱动、多策略贪心、独立复核
++    └─ PlanProposal              草稿、阻断原因、推荐方案、最多两个额外备选
++```
++
++## 基线规则
++
++- Unix 毫秒表示区间，半开区间允许上一任务结束与下一任务开始相等。
++- 任务时长必须为正整数分钟，缺失或非法不猜测。窗口限制在指定日期内；
++  请求时间在当天或之后时不得安排过去，保留 5 分钟准备时间。
++- 每段空闲区间按 15 分钟枚举，并加入边界和偏好定位点。候选对齐到分钟，
++  不人为把任务时长扩大到 15 分钟。旧时间轴只支持 0–1439，故当前最晚结束为 23:59。
++- 现有日程（包括 movable=true）全部作为占用；只有未来的动态重排模块会移动日程。
++  缺少已有日程结束时间沿用旧 MVP 30 分钟估计；不合法区间拒绝排程。
++- D 的保护性休息窗口作为硬限制，可处理跨午夜窗口；专注窗口、preferredStart 是软偏好。
++  有效且高疲劳/低精力摘要使新排任务之间至少间隔 15 分钟。
++- 资源必需项、网络及明确天气限制使用传入环境快照判定。
++  电脑按类型、其他可辨识资源按类型及标签匹配；天气只代表快照时刻，未覆盖执行时段会告警。
++- 已确认出行区间作为占用，并限制关联任务开始不早于到达；不调用真实路线服务。
++- finish_before_start：支持 candidateId 转 taskId、已解析 taskId、已有时间轴 taskId，
++  检查 minimumGapMin、未排入的前置任务和环依赖。
++- prefer_adjacent：已安排目标可作为软偏好，不因偏好牺牲硬约束。
++  start_together：当前单用户独占时间轴不支持同时开始，显式阻断并待用户澄清。
++- 贪心使用偏好优先、最早截止优先、优先级+最早时间三种策略，选择覆盖任务数最多、
++  优先级总和高、偏好代价低的方案。仍可能错过可行解，不保证全局最优。
++- 所有方案独立复核时长、边界、已占用时间、恢复间隔和依赖；去重后最多生成 3 个
++  （含推荐方案）。有阻断约束时只保留当前部分草稿，用 violations 说明缘由，不允许正式提交。
++- 现阶段沿用 urgency/importance 的初步排序和旧评分尺度，正式评分函数是阶段二。
++
++## 尚未解决
++
++- 持久化、选中备选的提交、版本与幂等、已完成和固定任务保护、变化触发的局部重排。
++- 仅支持现有中国/UTC 时区转换；完整 IANA/DST 和跨午夜存储适配后续单独处理。
++- 环境快照没有手机/平板及室内外的可靠核验字段，当前给出提醒而不伪造结论。
++  真实 C 接入后需要补齐执行前核验及路线变化处理。
++- 缺少任务状态/容量描述，因此不能自动支持同时开始、拆分任务或允许并行任务。
++- 初次排程中不隐式移动旧日程；既有 TimeSlot 若没有结束时间仍沿用 MVP 的 30 分钟估计。
++- 这里只返回 ConstraintViolation，澄清请求及 ContractResult 错误码映射由之后的接口联调实现。
++
++## 验收
++
++```bash
++npx vitest run src/services/planning
++npm run verify
++```
++
++新增 ConstraintPlanning.test.ts 保障精确时长、空档边界、日期、软偏好、固定日程、休息、
++依赖解析/失败/环、资源/天气、出行、截止窗口、多策略、备选去重以及输入不可变。
+diff --git a/src/services/planning/MvpPlanningEngine.ts b/src/services/planning/MvpPlanningEngine.ts
+index fd96b6a2e85fb074ae8cae0a8dfae8ba7f97ff84..b26778187d54c8f23c9647ebf3c6dd7cf3a8ca83 100644
+--- a/src/services/planning/MvpPlanningEngine.ts
++++ b/src/services/planning/MvpPlanningEngine.ts
+@@ -1,5 +1,4 @@
+ import type {
+-  ConstraintViolation,
+   PlanProposal,
+   PlannedTaskSlot,
+   PlanningRequest,
+@@ -7,165 +6,50 @@ import type {
+   ReplanRequest,
+ } from '@/domain/contracts';
+ import type { PlanningEngine } from './PlanningService';
+-import { localMinuteToUnix } from './timeConversion';
++import { normalizeProblem } from './engine/constraints';
++import { solveBaseline } from './engine/baselineSolver';
+ 
+ interface Options {
+   newId: (prefix: string) => string;
+   now: () => number;
+ }
+ 
+-interface BusyRange {
+-  startAt: number;
+-  endAt: number;
++function averageScore(slots: PlannedTaskSlot[]): number {
++  return slots.length ? Math.round(slots.reduce((sum, slot) => sum + slot.score, 0) / slots.length) : 0;
+ }
+ 
+-function firstConflict(startAt: number, endAt: number, busy: BusyRange[]): BusyRange | undefined {
+-  return busy.find((range) => startAt < range.endAt && endAt > range.startAt);
+-}
+-
+-function resourceViolation(request: PlanningRequest, taskId: string): ConstraintViolation | undefined {
+-  const input = request.tasks.find((item) => item.taskId === taskId);
+-  const task = input?.candidate;
+-  if (!task) return undefined;
+-  const missing = task.resources.filter((required) => {
+-    if (!required.required) return false;
+-    return !request.contextSnapshot.availableResources.some(
+-      (available) => available.type === required.type && available.available,
+-    );
+-  });
+-  if (missing.length === 0) return undefined;
+-  return {
+-    code: 'resource_unavailable',
+-    taskIds: [taskId],
+-    message: `缺少资源：${missing.map((item) => item.label).join('、')}`,
+-    blocking: true,
+-  };
+-}
+-
+-/** B 模块 MVP 排程内核：按优先级找首个无冲突时间段，并执行资源与网络守卫。 */
++/** B 模块基础排程：规范化 DTO → 多策略约束求解 → 独立复核 → 草稿方案。 */
+ export class MvpPlanningEngine implements PlanningEngine {
+   constructor(private readonly options: Options) {}
+ 
+   async propose(request: PlanningRequest): Promise<PlanProposal> {
+-    const dayStart = localMinuteToUnix(request.date, 0, request.timeZone);
+-    const dayEnd = dayStart + 24 * 60 * 60_000;
+-    const focusStart = request.personalContext.preferredFocusWindows[0]?.startMin ?? 8 * 60;
+-    const health = request.personalContext.currentHealth;
+-    const recoveryBuffer = health && health.expiresAt > request.meta.producedAt && (health.fatigueRisk === 'high' || health.level === 'low') ? 15 * 60_000 : 0;
+-    const busy: BusyRange[] = [
+-      ...request.existingSlots.map((slot) => ({
+-        startAt: slot.startAt,
+-        endAt: slot.endAt ?? slot.startAt + 30 * 60_000,
+-      })),
+-      ...request.personalContext.protectedRestWindows.map((period) => ({
+-        startAt: localMinuteToUnix(request.date, period.startMin, request.timeZone),
+-        endAt: localMinuteToUnix(request.date, period.endMin, request.timeZone),
+-      })),
+-    ].sort((a, b) => a.startAt - b.startAt);
+-    const fixedBusy = busy.map((range) => ({ ...range }));
+-    const slots: PlannedTaskSlot[] = [];
+-    const violations: ConstraintViolation[] = [];
+-    const ordered = [...request.tasks].sort(
+-      (a, b) => b.candidate.urgency - a.candidate.urgency
+-        || b.candidate.importance - a.candidate.importance
+-        || a.taskId.localeCompare(b.taskId),
+-    );
+-
+-    for (const input of ordered) {
+-      const task = input.candidate;
+-      const missingResource = resourceViolation(request, input.taskId);
+-      if (missingResource) {
+-        violations.push(missingResource);
+-        continue;
+-      }
+-      if (task.conditions.needsNetwork && !request.contextSnapshot.networkAvailable) {
+-        violations.push({
+-          code: 'condition_unsatisfied',
+-          taskIds: [input.taskId],
+-          message: '任务需要网络，但当前网络不可用',
+-          blocking: true,
+-        });
+-        continue;
+-      }
+-
+-      const durationMs = Math.max(15, task.expectedDurationMin ?? 60) * 60_000;
+-      const preferred = localMinuteToUnix(request.date, focusStart, request.timeZone);
+-      const requestTimeOnThisDay =
+-        request.meta.producedAt >= dayStart && request.meta.producedAt < dayEnd
+-          ? request.meta.producedAt + 5 * 60_000
+-          : dayStart;
+-      let cursor = Math.max(
+-        dayStart,
+-        preferred,
+-        requestTimeOnThisDay,
+-        task.timeWindow.earliestStart ?? dayStart,
+-      );
+-      const latestEnd = Math.min(dayEnd, task.timeWindow.latestEnd ?? dayEnd);
+-      while (cursor + durationMs <= latestEnd) {
+-        const conflict = firstConflict(cursor, cursor + durationMs, busy);
+-        if (!conflict) break;
+-        cursor = conflict.endAt;
+-      }
+-      if (cursor + durationMs > latestEnd) {
+-        violations.push({
+-          code: 'deadline_risk',
+-          taskIds: [input.taskId],
+-          message: '可用时间不足，无法在截止时间前安排',
+-          blocking: true,
+-        });
+-        continue;
++    const problem = normalizeProblem(request);
++    const { primary, variants } = solveBaseline(problem);
++    const slotIds = new Map(primary.slots.map((slot) => [slot.taskId, this.options.newId('slot')]));
++    const materialize = (slots: PlannedTaskSlot[]) => slots.map((slot) => {
++      const result = structuredClone(slot);
++      const task = request.tasks.find((input) => input.taskId === slot.taskId)!.candidate;
++      const requiresWeather = task.weatherSensitive
++        || (task.conditions.weather?.length && !task.conditions.weather.includes('any'));
++      if (requiresWeather && (!request.contextSnapshot.weather
++        || request.contextSnapshot.weather.expiresAt < slot.endAt)) {
++        result.warnings.push('天气快照未覆盖完整任务时段，执行前需重新核验');
+       }
+-
+-      const slot: PlannedTaskSlot = {
+-        slotId: this.options.newId('slot'),
+-        taskId: input.taskId,
+-        content: task.title,
+-        sectionId: 'study',
+-        startAt: cursor,
+-        endAt: cursor + durationMs,
+-        location: task.location,
+-        score: 80 + task.importance + task.urgency,
+-        reasons: ['避开现有时间段和休息时段', '满足当前资源与网络条件', ...(recoveryBuffer ? ['根据当前状态，任务之间预留 15 分钟恢复时间'] : [])],
+-        warnings: [],
+-      };
+-      slots.push(slot);
+-      busy.push({ startAt: slot.startAt, endAt: slot.endAt + recoveryBuffer });
+-      busy.sort((a, b) => a.startAt - b.startAt);
+-    }
+-
+-    const score = slots.length === 0
+-      ? 0
+-      : Math.round(slots.reduce((sum, slot) => sum + slot.score, 0) / slots.length);
+-    const planId = this.options.newId('plan');
+-    const proposalId = this.options.newId('proposal');
+-    const alternatives = slots.length === 0 ? [] : [{
++      return { ...result, slotId: slotIds.get(slot.taskId)! };
++    });
++    const slots = materialize(primary.slots);
++    const score = averageScore(slots);
++    const alternatives = variants.map((variant, index) => ({
+       id: this.options.newId('alternative'),
+-      slots: structuredClone(slots),
+-      tradeOffs: ['优先满足当前偏好专注时段'],
+-      score,
+-    }];
+-    const shiftedSlots = slots.map((slot) => ({
+-      ...slot,
+-      startAt: slot.startAt + 30 * 60_000,
+-      endAt: slot.endAt + 30 * 60_000,
+-      reasons: [...slot.reasons, '整体后移 30 分钟，保留缓冲时间'],
++      slots: materialize(variant),
++      score: Math.max(0, averageScore(variant) - index * 3),
++      tradeOffs: index === 0
++        ? ['优先保证约束可行与任务覆盖率，再考虑优先级和偏好']
++        : ['在相同任务集合与硬约束下提供不同的可行时间安排'],
+     }));
+-    const shiftedValid = shiftedSlots.length > 0 && shiftedSlots.every((slot) => {
+-      const task = request.tasks.find((item) => item.taskId === slot.taskId)?.candidate;
+-      return slot.endAt <= Math.min(dayEnd, task?.timeWindow.latestEnd ?? dayEnd)
+-        && !firstConflict(slot.startAt, slot.endAt, fixedBusy);
+-    });
+-    if (shiftedValid) {
+-      alternatives.push({
+-        id: this.options.newId('alternative'),
+-        slots: shiftedSlots,
+-        tradeOffs: ['开始时间更晚，但预留了额外准备时间'],
+-        score: Math.max(0, score - 3),
+-      });
+-    }
+     return {
+-      planId,
+-      proposalId,
++      planId: this.options.newId('plan'),
++      proposalId: this.options.newId('proposal'),
+       userId: request.userId,
+       revision: 1,
+       date: request.date,
+@@ -174,11 +58,15 @@ export class MvpPlanningEngine implements PlanningEngine {
+       alternatives,
+       recommendedAlternativeId: alternatives[0]?.id,
+       alternativeShortfallReason: alternatives.length < 2
+-        ? '当天剩余时间或既有日程不足以生成第二个无冲突方案'
++        ? primary.violations.some((item) => item.blocking)
++          ? '存在阻断性约束，请修正任务或上下文后重新排程'
++          : '当前约束和搜索范围内未找到第二个可行方案'
+         : undefined,
+-      violations,
++      violations: primary.violations,
+       score,
+-      summaryReasons: slots.length > 0 ? ['已按紧急度、重要度和可用时间生成无冲突方案'] : ['没有可提交的时间段'],
++      summaryReasons: slots.length > 0
++        ? ['已生成无重叠时间段并复核硬约束', ...(primary.violations.length ? ['部分任务未能安排，请查阅约束问题'] : [])]
++        : ['没有可提交的时间段'],
+       status: 'draft',
+       generatedAt: this.options.now(),
+     };
+diff --git a/src/services/planning/__tests__/ConstraintPlanning.test.ts b/src/services/planning/__tests__/ConstraintPlanning.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..d8d6cc18e1ba0a9a321b0918dbad596fea562ac6
+--- /dev/null
++++ b/src/services/planning/__tests__/ConstraintPlanning.test.ts
+@@ -0,0 +1,199 @@
++import { describe, expect, it } from 'vitest';
++import type { PlanningRequest, PlanningTaskInput } from '@/domain/contracts';
++import {
++  confirmedTaskCandidateFixture, contextSnapshotFixture, personalContextFixture,
++} from '@/domain/contracts/__fixtures__';
++import { MvpPlanningEngine } from '../MvpPlanningEngine';
++import { PlanningService } from '../PlanningService';
++import { localMinuteToUnix } from '../timeConversion';
++import { candidateStarts, freeRanges, MINUTE } from '../engine/timeRanges';
++
++const date = '2027-01-15';
++const timeZone = 'Asia/Shanghai';
++const at = (minute: number) => localMinuteToUnix(date, minute, timeZone);
++function task(id: string, duration = 30, window: PlanningTaskInput['candidate']['timeWindow'] = {}): PlanningTaskInput {
++  const candidate = {
++    ...structuredClone(confirmedTaskCandidateFixture), id: `candidate-${id}`, title: id,
++    expectedDurationMin: duration, timeWindow: window, dependencies: [], resources: [],
++    location: undefined, conditions: {}, urgency: 3 as const, importance: 3 as const,
++  };
++  return { taskId: id, candidateId: candidate.id, candidateRevision: candidate.revision, candidate };
++}
++function request(tasks: PlanningTaskInput[]): PlanningRequest {
++  const producedAt = at(7 * 60);
++  return {
++    meta: { contractVersion: '1.1.0', requestId: 'r', correlationId: 'c', producer: 'B', producedAt },
++    userId: 'user-demo', date, timeZone, tasks,
++    existingSlots: [],
++    personalContext: {
++      ...structuredClone(personalContextFixture),
++      preferredFocusWindows: [{ startMin: 540, endMin: 690 }],
++      protectedRestWindows: [{ startMin: 720, endMin: 780 }],
++      currentHealth: undefined,
++    },
++    contextSnapshot: { ...structuredClone(contextSnapshotFixture), capturedAt: producedAt,
++      expiresAt: at(1439), weather: { condition: 'clear', observedAt: producedAt, expiresAt: at(1439) } },
++    confirmedTravel: [],
++  };
++}
++async function plan(input: PlanningRequest) {
++  let i = 0;
++  return new PlanningService(new MvpPlanningEngine({ newId: (prefix) => `${prefix}-${++i}`, now: () => input.meta.producedAt })).propose(input);
++}
++describe('基础约束排程', () => {
++  it('合并相交日程、允许相接边界，候选保留非 15 分钟整点及精确时长', () => {
++    const busy = [{ startAt: at(540), endAt: at(560) }, { startAt: at(550), endAt: at(570) }];
++    expect(freeRanges({ startAt: at(530), endAt: at(580) }, busy)).toEqual([
++      { startAt: at(530), endAt: at(540) }, { startAt: at(570), endAt: at(580) },
++    ]);
++    expect(candidateStarts({ startAt: at(531), endAt: at(540) }, 9 * MINUTE, busy)).toEqual([at(531)]);
++  });
++  it('专注时段是软偏好；紧迫早间任务可提前且不把 8 分钟变成 15 分钟', async () => {
++    const input = request([task('early', 8, { earliestStart: at(482), latestEnd: at(490) })]);
++    const result = await plan(input);
++    expect(result.violations).toEqual([]);
++    expect(result.slots[0]).toMatchObject({ startAt: at(482), endAt: at(490) });
++    expect(result.alternatives).toHaveLength(1);
++  });
++  it('明确 preferredStart 优先于专注时段，输入不被修改', async () => {
++    const input = request([task('preferred', 30, { preferredStart: at(850) })]);
++    const original = structuredClone(input);
++    const result = await plan(input);
++    expect(result.slots[0].startAt).toBe(at(850));
++    expect(input).toEqual(original);
++  });
++  it('不移动既有日程（即使 movable=true），保护午休以及跨午夜休息', async () => {
++    const input = request([task('bounded', 40, { earliestStart: at(660), latestEnd: at(900) })]);
++    input.existingSlots.push({ id: 'fixed', date, startAt: at(660), endAt: at(720), movable: true });
++    const result = await plan(input);
++    expect(result.slots[0].startAt).toBeGreaterThanOrEqual(at(780));
++    const night = request([task('night', 30, { earliestStart: at(1380) })]);
++    night.personalContext.protectedRestWindows = [{ startMin: 1380, endMin: 420 }];
++    expect((await plan(night)).violations).toContainEqual(expect.objectContaining({ blocking: true, code: 'deadline_risk' }));
++  });
++  it('前置依赖接受 candidateId 和已解析 taskId；高紧急度不能跳过前置', async () => {
++    const a = task('a', 30);
++    const b = task('b', 20);
++    const c = task('c', 20);
++    b.candidate.urgency = 5;
++    b.candidate.dependencies = [{ targetId: a.candidateId, relation: 'finish_before_start', minimumGapMin: 12 }];
++    c.candidate.dependencies = [{ targetId: b.taskId, relation: 'finish_before_start' }];
++    const result = await plan(request([c, b, a]));
++    expect(result.violations).toEqual([]);
++    expect(result.slots.map((slot) => slot.taskId)).toEqual(['a', 'b', 'c']);
++    expect(result.slots[1].startAt).toBeGreaterThanOrEqual(result.slots[0].endAt + 12 * MINUTE);
++    expect(result.slots[2].startAt).toBeGreaterThanOrEqual(result.slots[1].endAt);
++  });
++  it('前置任务可来自已有时间轴，缺少目标则显式阻断', async () => {
++    const b = task('b');
++    b.candidate.dependencies = [{ targetId: 'existing-task', relation: 'finish_before_start', minimumGapMin: 10 }];
++    const input = request([b]);
++    input.existingSlots.push({ id: 'existing', taskId: 'existing-task', date, startAt: at(540), endAt: at(600), movable: false });
++    expect((await plan(input)).slots[0].startAt).toBeGreaterThanOrEqual(at(610));
++    input.existingSlots = [];
++    const unknown = await plan(input);
++    expect(unknown.slots).toHaveLength(0);
++    expect(unknown.violations[0]).toMatchObject({ code: 'dependency_violation', blocking: true, taskIds: ['b'] });
++  });
++  it('环依赖、自依赖、同起冲突：不能伪造可提交方案', async () => {
++    const a = task('a');
++    const b = task('b');
++    a.candidate.dependencies = [{ targetId: b.taskId, relation: 'finish_before_start' }];
++    b.candidate.dependencies = [{ targetId: a.taskId, relation: 'finish_before_start' }];
++    const cycle = await plan(request([a, b]));
++    expect(cycle.slots).toHaveLength(0);
++    expect(cycle.violations).toContainEqual(expect.objectContaining({ code: 'dependency_violation', blocking: true }));
++    b.candidate.dependencies = [{ targetId: b.taskId, relation: 'finish_before_start' }];
++    expect((await plan(request([a, b]))).slots).toHaveLength(0);
++    a.candidate.dependencies = [{ targetId: b.taskId, relation: 'start_together' }];
++    b.candidate.dependencies = [];
++    const simultaneous = await plan(request([a, b]));
++    expect(simultaneous.violations).toContainEqual(expect.objectContaining({ code: 'dependency_violation', blocking: true }));
++  });
++  it('前置任务缺资源后，依赖任务不能继续安排；未知时长不猜测', async () => {
++    const a = task('a');
++    a.candidate.resources = [{ type: 'document', label: '指定材料', required: true }];
++    const b = task('b');
++    b.candidate.dependencies = [{ targetId: a.taskId, relation: 'finish_before_start' }];
++    const c = task('c');
++    delete c.candidate.expectedDurationMin;
++    const result = await plan(request([a, b, c]));
++    expect(result.slots).toHaveLength(0);
++    expect(result.violations.map((v) => v.code)).toEqual(expect.arrayContaining([
++      'resource_unavailable', 'dependency_violation', 'condition_unsatisfied',
++    ]));
++  });
++  it('明确天气、网络、指定资源不满足时阻断，而非强行排程', async () => {
++    const a = task('weather');
++    a.candidate.conditions.weather = ['clear'];
++    const b = task('network');
++    b.candidate.conditions.needsNetwork = true;
++    const c = task('resource');
++    c.candidate.resources = [{ type: 'document', label: '材料 A', required: true }];
++    const input = request([a, b, c]);
++    input.contextSnapshot.weather!.condition = 'rain';
++    input.contextSnapshot.networkAvailable = false;
++    input.contextSnapshot.availableResources.push({ type: 'document', label: '材料 B', available: true, confidence: 1 });
++    const result = await plan(input);
++    expect(result.slots).toHaveLength(0);
++    expect(result.violations.filter((v) => v.blocking)).toHaveLength(3);
++  });
++  it('已确认出行占用区间并限制任务到达时间', async () => {
++    const input = request([task('a', 30, { earliestStart: at(540) })]);
++    input.confirmedTravel = [{
++      id: 'route', userId: input.userId, requestId: 'travel-r', taskId: 'a', revision: 1,
++      mode: 'walk', departAt: at(540), arriveAt: at(565), durationMin: 25,
++      weatherRisk: 'low', reliability: 1, reasons: [], status: 'confirmed',
++    }];
++    const result = await plan(input);
++    expect(result.violations).toEqual([]);
++    expect(result.slots[0]).toMatchObject({ travelProposalId: 'route' });
++    expect(result.slots[0].startAt).toBeGreaterThanOrEqual(at(565));
++  });
++  it('多策略避免宽松高优先级任务占满紧截止窗口，所有备选满足硬约束', async () => {
++    const high = task('high', 60, { earliestStart: at(540), latestEnd: at(660) });
++    high.candidate.urgency = 5;
++    const tight = task('tight', 60, { earliestStart: at(540), latestEnd: at(600) });
++    const result = await plan(request([high, tight]));
++    expect(result.violations).toEqual([]);
++    expect(result.slots.map((slot) => slot.taskId)).toEqual(['tight', 'high']);
++    for (const alternative of result.alternatives) {
++      expect(alternative.slots[0].endAt).toBeLessThanOrEqual(at(600));
++      expect(alternative.slots[1].startAt).toBeGreaterThanOrEqual(alternative.slots[0].endAt);
++      expect(alternative.slots[1].endAt).toBeLessThanOrEqual(at(660));
++    }
++  });
++  it('过往计划日期不再生成时间段；今天从请求后的准备时间开始', async () => {
++    const input = request([task('a')]);
++    input.meta.producedAt = at(600) + 30_000;
++    expect((await plan(input)).slots[0].startAt).toBeGreaterThanOrEqual(at(606));
++    input.date = '2027-01-14';
++    const result = await plan(input);
++    expect(result.slots).toHaveLength(0);
++    expect(result.violations[0]).toMatchObject({ code: 'deadline_risk', blocking: true });
++  });
++  it('偏好相邻是软约束，存在可行空档时靠近已排目标', async () => {
++    const a = task('a', 30, { earliestStart: at(540), latestEnd: at(570) });
++    a.candidate.urgency = 5;
++    const b = task('b', 30);
++    b.candidate.dependencies = [{ targetId: a.taskId, relation: 'prefer_adjacent', minimumGapMin: 5 }];
++    const result = await plan(request([a, b]));
++    expect(result.violations).toEqual([]);
++    expect(result.slots[1].startAt).toBe(at(575));
++  });
++  it('所有备选去重、任务标识稳定，并标注天气快照不能覆盖未来时段', async () => {
++    const a = task('a', 30, { preferredStart: at(850) });
++    a.candidate.conditions.weather = ['clear'];
++    const input = request([a]);
++    input.contextSnapshot.weather!.expiresAt = at(800);
++    const result = await plan(input);
++    expect(result.alternatives.length).toBeGreaterThanOrEqual(2);
++    const times = result.alternatives.map((alternative) => alternative.slots[0].startAt);
++    expect(new Set(times).size).toBe(times.length);
++    expect(result.alternatives.every((alternative) => alternative.slots[0].slotId === result.slots[0].slotId)).toBe(true);
++    expect(result.slots[0].warnings).toContain('天气快照未覆盖完整任务时段，执行前需重新核验');
++  });
++  it('拒绝重复 taskId，避免计划与持久化映射歧义', async () => {
++    await expect(plan(request([task('a'), task('a')]))).rejects.toThrow('重复 taskId');
++  });
++});
+diff --git a/src/services/planning/engine/baselineSolver.ts b/src/services/planning/engine/baselineSolver.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..d912bf132e6ce1435204935f6b0f55fc846066dd
+--- /dev/null
++++ b/src/services/planning/engine/baselineSolver.ts
+@@ -0,0 +1,175 @@
++import type { ConstraintViolation, PlannedTaskSlot } from '@/domain/contracts';
++import { blocking, type NormalizedTask, type PlanningProblem } from './constraints';
++import { candidateStarts, MINUTE, overlaps, type TimeRange } from './timeRanges';
++
++type Placement = PlannedTaskSlot;
++type Mode = 'preferred' | 'deadline' | 'early';
++interface Solution {
++  slots: Placement[];
++  violations: ConstraintViolation[];
++  preference: number;
++}
++
++function priority(task: NormalizedTask): number {
++  return task.input.candidate.urgency * 5 + task.input.candidate.importance;
++}
++
++function preferencePenalty(task: NormalizedTask, start: number, problem: PlanningProblem,
++  placed: Map<string, TimeRange>): number {
++  let cost = 0;
++  if (task.preferredStart !== undefined) cost += Math.abs(start - task.preferredStart) / MINUTE;
++  else if (problem.focus.length && !problem.focus.some((range) => start >= range.startAt
++    && start + task.durationMs <= range.endAt)) cost += 30;
++  for (const dep of task.dependencies) {
++    const target = placed.get(dep.targetId) ?? problem.existingByTask.get(dep.targetId);
++    if (dep.relation === 'prefer_adjacent' && target) {
++      cost += Math.abs(start - target.endAt - dep.gapMs) / MINUTE;
++    }
++  }
++  return cost;
++}
++
++/** 优先级仅决定遍历顺序；硬约束永远不允许用得分抵消。 */
++function compareTasks(a: NormalizedTask, b: NormalizedTask, mode: Mode): number {
++  const deadline = (a.interval.endAt - a.durationMs) - (b.interval.endAt - b.durationMs);
++  const rank = priority(b) - priority(a);
++  return (mode === 'deadline' ? deadline || rank : rank || deadline)
++    || a.input.taskId.localeCompare(b.input.taskId);
++}
++
++function solve(problem: PlanningProblem, mode: Mode): Solution {
++  const pending = [...problem.tasks].sort((a, b) => compareTasks(a, b, mode));
++  const violations = [...problem.violations];
++  const blocked = new Set(violations.filter((issue) => issue.blocking).flatMap((issue) => issue.taskIds));
++  const placed = new Map<string, Placement>();
++  let preference = 0;
++  while (pending.length) {
++    // 先处理入度为 0 的任务（或已知不可能满足的前置任务），不能按分数跳过前置约束。
++    const index = pending.findIndex((task) => blocked.has(task.input.taskId)
++      || task.dependencies.filter((dep) => dep.relation === 'finish_before_start').every((dep) =>
++        placed.has(dep.targetId) || problem.existingByTask.has(dep.targetId) || blocked.has(dep.targetId)));
++    if (index < 0) {
++      // 剩余节点可能是环，也可能被环阻塞；不能误称每个节点都直接参与循环。
++      violations.push(blocking('dependency_violation', pending.map((task) => task.input.taskId),
++        '前置依赖存在循环或受循环阻塞，无法继续排程'));
++      break;
++    }
++    const [task] = pending.splice(index, 1);
++    const { input } = task;
++    if (blocked.has(input.taskId)) continue;
++    let earliest = task.interval.startAt;
++    let invalidDep = false;
++    const anchors = [...problem.focus.map((range) => range.startAt)];
++    if (task.preferredStart !== undefined) anchors.push(task.preferredStart);
++    for (const dep of task.dependencies) {
++      const predecessor = placed.get(dep.targetId) ?? problem.existingByTask.get(dep.targetId);
++      if (dep.relation === 'finish_before_start') {
++        if (!predecessor || blocked.has(dep.targetId)) {
++          violations.push(blocking('dependency_violation', [input.taskId], `前置任务 ${dep.targetId} 未能安排`));
++          invalidDep = true;
++        } else earliest = Math.max(earliest, predecessor.endAt + dep.gapMs);
++      } else if (predecessor) anchors.push(predecessor.endAt + dep.gapMs);
++    }
++    if (invalidDep) {
++      blocked.add(input.taskId);
++      continue;
++    }
++    // 双向扩展已排任务，保证后插入到其前面的任务也有恢复间隔。
++    const busy = [...problem.fixedBusy, ...[...placed.values()].map((slot) => ({
++      startAt: slot.startAt - problem.recoveryMs,
++      endAt: slot.endAt + problem.recoveryMs,
++    }))];
++    const candidates = candidateStarts({ startAt: earliest, endAt: task.interval.endAt },
++      task.durationMs, busy, anchors);
++    if (mode === 'preferred') candidates.sort((a, b) =>
++      preferencePenalty(task, a, problem, placed) - preferencePenalty(task, b, problem, placed) || a - b);
++    const startAt = candidates[0];
++    if (startAt === undefined) {
++      violations.push(blocking('deadline_risk', [input.taskId], '满足依赖、既有日程和休息约束的可用时间不足'));
++      blocked.add(input.taskId);
++      continue;
++    }
++    const candidate = input.candidate;
++    const warnings = [...task.warnings];
++    const reasons = ['避开已有日程和保护性休息时段', '满足必要资源、当前可核验条件和时间边界'];
++    if (task.dependencies.some((dep) => dep.relation === 'finish_before_start')) reasons.push('满足前置任务和最小间隔约束');
++    if (task.travel) reasons.push('已预留确认的出行时间，任务不早于到达时刻');
++    if (problem.recoveryMs) reasons.push('任务之间预留 15 分钟恢复时间');
++    const endAt = startAt + task.durationMs;
++    preference += preferencePenalty(task, startAt, problem, placed);
++    placed.set(input.taskId, {
++      slotId: input.taskId, // 内部临时标识，输出阶段由 ID 工厂替换
++      taskId: input.taskId,
++      content: candidate.title,
++      sectionId: 'study',
++      startAt,
++      endAt,
++      location: candidate.location,
++      travelProposalId: task.travel?.id,
++      score: 80 + candidate.importance + candidate.urgency,
++      reasons,
++      warnings,
++    });
++  }
++  return { slots: [...placed.values()].sort((a, b) => a.startAt - b.startAt || a.taskId.localeCompare(b.taskId)), violations, preference };
++}
++
++function signature(slots: readonly Placement[]): string {
++  return JSON.stringify(slots.map((slot) => [slot.taskId, slot.startAt, slot.endAt]));
++}
++
++/** 独立复核完整方案与备选：窗口、占用、恢复、依赖、时长。 */
++export function checkPlacements(problem: PlanningProblem, slots: readonly Placement[]): boolean {
++  const map = new Map(slots.map((slot) => [slot.taskId, slot]));
++  if (map.size !== slots.length) return false;
++  for (const slot of slots) {
++    const task = problem.tasks.find((item) => item.input.taskId === slot.taskId);
++    if (!task || !Number.isFinite(slot.startAt) || !Number.isFinite(slot.endAt)
++      || slot.startAt < task.interval.startAt || slot.endAt > task.interval.endAt
++      || slot.endAt - slot.startAt !== task.durationMs
++      || problem.fixedBusy.some((busy) => overlaps(busy, slot))) return false;
++    if (slots.some((other) => other.taskId !== slot.taskId && overlaps(slot, {
++      startAt: other.startAt - problem.recoveryMs,
++      endAt: other.endAt + problem.recoveryMs,
++    }))) return false;
++    for (const dep of task.dependencies) {
++      if (dep.relation !== 'finish_before_start') continue;
++      const previous = map.get(dep.targetId) ?? problem.existingByTask.get(dep.targetId);
++      if (!previous || slot.startAt < previous.endAt + dep.gapMs) return false;
++    }
++  }
++  return true;
++}
++
++/** 有界、多策略贪心：先尽可能完整，再考虑优先级和偏好；非全局最优保证。 */
++export function solveBaseline(problem: PlanningProblem): { primary: Solution; variants: Placement[][] } {
++  const solutions = (['preferred', 'deadline', 'early'] as const).map((mode) => solve(problem, mode))
++    .filter((solution) => checkPlacements(problem, solution.slots));
++  const rank = (solution: Solution) => solution.slots.reduce((sum, slot) =>
++    sum + priority(problem.tasks.find((task) => task.input.taskId === slot.taskId)!), 0);
++  solutions.sort((a, b) => b.slots.length - a.slots.length || rank(b) - rank(a)
++    || a.preference - b.preference || a.violations.length - b.violations.length);
++  const primary = solutions[0] ?? {
++    slots: [], preference: 0,
++    violations: [...problem.violations, blocking('time_conflict', problem.tasks.map((task) => task.input.taskId), '内部方案复核未通过')],
++  };
++  if (primary.slots.length === 0) return { primary, variants: [] };
++  const variants = [primary.slots];
++  // 部分排程用于解释失败原因，不为阻断性草稿生成可误解的其他备选。
++  if (primary.violations.some((item) => item.blocking)) return { primary, variants };
++  const shifted = primary.slots.map((slot) => ({
++    ...slot, startAt: slot.startAt + 30 * MINUTE, endAt: slot.endAt + 30 * MINUTE,
++    reasons: [...slot.reasons, '整体后移 30 分钟，留出额外准备时间'],
++  }));
++  const seen = new Set([signature(primary.slots)]);
++  for (const slots of [...solutions.slice(1).filter((item) => !item.violations.some((v) => v.blocking)).map((item) => item.slots), shifted]) {
++    if (slots.length !== primary.slots.length || !checkPlacements(problem, slots)) continue;
++    const key = signature(slots);
++    if (!seen.has(key)) {
++      variants.push(slots);
++      seen.add(key);
++    }
++    if (variants.length === 3) break;
++  }
++  return { primary, variants };
++}
+diff --git a/src/services/planning/engine/constraints.ts b/src/services/planning/engine/constraints.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..36ca9020f63f538ed9269bd1176fa2d85a16cb44
+--- /dev/null
++++ b/src/services/planning/engine/constraints.ts
+@@ -0,0 +1,208 @@
++import type {
++  ConstraintViolation,
++  PlanningRequest,
++  PlanningTaskInput,
++  ConfirmedTravelProposal,
++} from '@/domain/contracts';
++import { DomainError } from '@/domain/errors';
++import { localMinuteToUnix } from '../timeConversion';
++import { MINUTE, overlaps, type TimeRange } from './timeRanges';
++
++export interface NormalizedDependency {
++  targetId: string;
++  relation: 'finish_before_start' | 'prefer_adjacent';
++  gapMs: number;
++}
++
++export interface NormalizedTask {
++  input: PlanningTaskInput;
++  interval: TimeRange;
++  durationMs: number;
++  dependencies: NormalizedDependency[];
++  preferredStart?: number;
++  travel?: ConfirmedTravelProposal;
++  warnings: string[];
++}
++
++export interface PlanningProblem {
++  tasks: NormalizedTask[];
++  fixedBusy: TimeRange[];
++  focus: TimeRange[];
++  existingByTask: Map<string, TimeRange>;
++  recoveryMs: number;
++  violations: ConstraintViolation[];
++}
++
++type ViolationCode = ConstraintViolation['code'];
++
++export function blocking(code: ViolationCode, taskIds: string[], message: string): ConstraintViolation {
++  return { code, taskIds, message, blocking: true };
++}
++
++function localWindows(
++  request: PlanningRequest,
++  windows: Array<{ startMin: number; endMin: number }>,
++): TimeRange[] {
++  const at = (minute: number) => localMinuteToUnix(request.date, minute, request.timeZone);
++  return windows.flatMap(({ startMin, endMin }) => {
++    if (!Number.isInteger(startMin) || !Number.isInteger(endMin)
++      || startMin < 0 || startMin > 1439 || endMin < 0 || endMin > 1439) {
++      throw new DomainError('个人时间窗口不合法');
++    }
++    // 如 23:00–07:00，拆分到当天两端。相等表示空区间。
++    if (startMin > endMin) return [
++      { startAt: at(0), endAt: at(endMin) },
++      { startAt: at(startMin), endAt: at(1439) },
++    ];
++    return [{ startAt: at(startMin), endAt: at(endMin) }];
++  }).filter((range) => range.startAt < range.endAt);
++}
++
++function checkConditions(request: PlanningRequest, input: PlanningTaskInput): ConstraintViolation[] {
++  const task = input.candidate;
++  const snapshot = request.contextSnapshot;
++  const violations: ConstraintViolation[] = [];
++  const missing = task.resources.filter((required) => {
++    if (!required.required) return false;
++    if (required.type === 'network') return !snapshot.networkAvailable;
++    return !snapshot.availableResources.some((available) =>
++      available.type === required.type && available.available
++      && (required.type === 'computer'
++        || available.label.trim().toLowerCase() === required.label.trim().toLowerCase()));
++  });
++  if (missing.length) violations.push(blocking('resource_unavailable', [input.taskId],
++    `缺少必要资源：${missing.map((item) => item.label).join('、')}`));
++  if (task.conditions.needsNetwork && !snapshot.networkAvailable) {
++    violations.push(blocking('condition_unsatisfied', [input.taskId], '任务需要网络，但当前网络不可用'));
++  }
++  const allowed = task.conditions.weather;
++  if (allowed?.length && !allowed.includes('any')) {
++    const weather = snapshot.weather;
++    if (!weather || weather.expiresAt <= request.meta.producedAt || weather.condition === 'unknown'
++      || !allowed.includes(weather.condition)) {
++      violations.push(blocking('condition_unsatisfied', [input.taskId], '当前天气未知、过期或不满足任务要求'));
++    }
++  }
++  // ContextSnapshot 只有 computer 资源可直接佐证；手机/平板、室内外没有可靠独立字段。
++  if (task.conditions.device?.length && task.conditions.device.every((device) => device === 'computer')
++    && !snapshot.availableResources.some((resource) => resource.type === 'computer' && resource.available)) {
++    violations.push(blocking('resource_unavailable', [input.taskId], '任务需要电脑，但电脑资源不可用'));
++  }
++  return violations;
++}
++
++/** 仅消费已有契约 DTO，不调用 A/C/D 服务，不修改请求。 */
++export function normalizeProblem(request: PlanningRequest): PlanningProblem {
++  // 当前 TimeSlot 适配器采用 0–1439 分钟，且只实现上海/UTC 时区。
++  // 不默默将其他时区当作 UTC；完整 IANA 时区支持留给独立适配升级。
++  if (!['Asia/Shanghai', 'UTC', 'Etc/UTC'].includes(request.timeZone)) {
++    throw new DomainError('当前排程仅支持 Asia/Shanghai 与 UTC 时区');
++  }
++  const dayStart = localMinuteToUnix(request.date, 0, request.timeZone);
++  const dayEnd = localMinuteToUnix(request.date, 1439, request.timeZone);
++  if (!Number.isFinite(dayStart) || !/^\d{4}-\d{2}-\d{2}$/.test(request.date)
++    || new Date(Date.parse(`${request.date}T00:00:00Z`)).toISOString().slice(0, 10) !== request.date
++    || !Number.isFinite(request.meta.producedAt)) {
++    throw new DomainError('排程日期或请求时间无效');
++  }
++  const notBefore = Math.max(dayStart, request.meta.producedAt >= dayStart
++    ? request.meta.producedAt + 5 * MINUTE : dayStart);
++  const fixedBusy = localWindows(request, request.personalContext.protectedRestWindows);
++  const focus = localWindows(request, request.personalContext.preferredFocusWindows);
++  const existingByTask = new Map<string, TimeRange>();
++  const violations: ConstraintViolation[] = [];
++  for (const slot of request.existingSlots) {
++    const range = { startAt: slot.startAt, endAt: slot.endAt ?? slot.startAt + 30 * MINUTE };
++    if (!Number.isFinite(range.startAt) || !Number.isFinite(range.endAt) || range.startAt >= range.endAt) {
++      throw new DomainError('已有日程时间区间无效，不能安全排程');
++    }
++    // 基础排程不移动任何既有日程；movable 仅由重排阶段使用。
++    fixedBusy.push(range);
++    if (slot.taskId) {
++      const prior = existingByTask.get(slot.taskId);
++      if (!prior || prior.endAt < range.endAt) existingByTask.set(slot.taskId, range);
++    }
++  }
++  const byId = new Map<string, PlanningTaskInput>();
++  const byCandidate = new Map<string, string[]>();
++  for (const input of request.tasks) {
++    if (byId.has(input.taskId)) throw new DomainError('排程请求包含重复 taskId');
++    byId.set(input.taskId, input);
++    const ids = byCandidate.get(input.candidateId) ?? [];
++    byCandidate.set(input.candidateId, [...ids, input.taskId]);
++  }
++  const resolve = (id: string): string | undefined => {
++    if (byId.has(id) || existingByTask.has(id)) return id;
++    const candidates = byCandidate.get(id);
++    return candidates?.length === 1 ? candidates[0] : undefined;
++  };
++  const travelByTask = new Map<string, ConfirmedTravelProposal>();
++  for (const travel of request.confirmedTravel) {
++    if (travel.status !== 'confirmed' || travel.userId !== request.userId
++      || !Number.isFinite(travel.departAt) || !Number.isFinite(travel.arriveAt)
++      || travel.departAt >= travel.arriveAt || travelByTask.has(travel.taskId)) {
++      violations.push(blocking('travel_time_insufficient', [travel.taskId], '已确认出行方案无效或不唯一'));
++      continue;
++    }
++    const range = { startAt: travel.departAt, endAt: travel.arriveAt };
++    if (fixedBusy.some((busy) => overlaps(busy, range))) {
++      violations.push(blocking('travel_time_insufficient', [travel.taskId], '确认的出行时间与已有日程或休息冲突'));
++    }
++    travelByTask.set(travel.taskId, travel);
++    fixedBusy.push(range);
++  }
++  const health = request.personalContext.currentHealth;
++  const recoveryMs = health && health.sampledAt <= request.meta.producedAt
++    && health.expiresAt > request.meta.producedAt
++    && (health.fatigueRisk === 'high' || health.level === 'low') ? 15 * MINUTE : 0;
++  const tasks: NormalizedTask[] = [];
++  for (const input of request.tasks) {
++    const task = input.candidate;
++    const issues = checkConditions(request, input);
++    const duration = task.expectedDurationMin;
++    if (duration === undefined || !Number.isInteger(duration) || duration <= 0) {
++      issues.push(blocking('condition_unsatisfied', [input.taskId], '缺少有效预计时长，请补充正整数分钟数'));
++    }
++    const { earliestStart, latestEnd, preferredStart } = task.timeWindow;
++    if ([earliestStart, latestEnd, preferredStart].some((value) => value !== undefined && !Number.isFinite(value))) {
++      issues.push(blocking('condition_unsatisfied', [input.taskId], '任务时间窗口包含无效时间'));
++    }
++    if (existingByTask.has(input.taskId)) {
++      issues.push(blocking('time_conflict', [input.taskId], '该任务已存在于时间轴，请通过重排调整'));
++    }
++    const dependencies: NormalizedDependency[] = [];
++    for (const dep of task.dependencies) {
++      const target = resolve(dep.targetId);
++      if (!target || target === input.taskId || (dep.minimumGapMin !== undefined
++        && (!Number.isFinite(dep.minimumGapMin) || dep.minimumGapMin < 0))) {
++        issues.push(blocking('dependency_violation', [input.taskId], `无法解析或使用任务依赖：${dep.targetId}`));
++      } else if (dep.relation === 'start_together') {
++        issues.push(blocking('dependency_violation', [input.taskId, target],
++          '单用户独占时间轴不支持两个任务同时开始，请合并任务或确认依赖关系'));
++      } else {
++        dependencies.push({ targetId: target, relation: dep.relation, gapMs: (dep.minimumGapMin ?? 0) * MINUTE });
++      }
++    }
++    const travel = travelByTask.get(input.taskId);
++    const interval = {
++      startAt: Math.max(notBefore, earliestStart ?? dayStart, travel?.arriveAt ?? dayStart),
++      endAt: Math.min(dayEnd, latestEnd ?? dayEnd),
++    };
++    if (duration !== undefined && interval.startAt + duration * MINUTE > interval.endAt) {
++      issues.push(blocking('deadline_risk', [input.taskId], '可用时间不足，无法在截止时间前安排'));
++    }
++    const warnings: string[] = [];
++    if (task.conditions.environment && task.conditions.environment !== 'either') {
++      warnings.push('当前环境快照无法核验室内外条件，执行前需检查');
++    }
++    if (task.conditions.device?.some((device) => device === 'phone' || device === 'tablet')
++      && !task.conditions.device.includes('none')
++      && !(task.conditions.device.includes('computer')
++        && request.contextSnapshot.availableResources.some((resource) => resource.type === 'computer' && resource.available))) {
++      warnings.push('当前环境快照无法核验手机或平板设备，执行前需检查');
++    }
++    if (issues.length) violations.push(...issues);
++    else tasks.push({ input, interval, durationMs: duration! * MINUTE, dependencies, preferredStart, travel, warnings });
++  }
++  return { tasks, fixedBusy, focus, existingByTask, recoveryMs, violations };
++}
+diff --git a/src/services/planning/engine/timeRanges.ts b/src/services/planning/engine/timeRanges.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..83c528a8beb128aa611641af943f472e66a24b41
+--- /dev/null
++++ b/src/services/planning/engine/timeRanges.ts
+@@ -0,0 +1,63 @@
++/** 半开区间 [startAt, endAt)，统一使用 Unix 毫秒。 */
++export interface TimeRange {
++  startAt: number;
++  endAt: number;
++}
++
++export const MINUTE = 60_000;
++
++export function overlaps(a: TimeRange, b: TimeRange): boolean {
++  return a.startAt < b.endAt && b.startAt < a.endAt;
++}
++
++/** 合并重叠或相接的占用区间，保留输入不变。 */
++export function mergeBusy(ranges: readonly TimeRange[]): TimeRange[] {
++  const sorted = ranges.filter((range) => range.startAt < range.endAt)
++    .map((range) => ({ ...range })).sort((a, b) => a.startAt - b.startAt);
++  const merged: TimeRange[] = [];
++  for (const range of sorted) {
++    const last = merged[merged.length - 1];
++    if (last && range.startAt <= last.endAt) last.endAt = Math.max(last.endAt, range.endAt);
++    else merged.push(range);
++  }
++  return merged;
++}
++
++export function freeRanges(interval: TimeRange, busy: readonly TimeRange[]): TimeRange[] {
++  const free: TimeRange[] = [];
++  let cursor = interval.startAt;
++  for (const range of mergeBusy(busy)) {
++    if (range.endAt <= cursor) continue;
++    if (range.startAt >= interval.endAt) break;
++    if (range.startAt > cursor) free.push({ startAt: cursor, endAt: range.startAt });
++    cursor = Math.max(cursor, range.endAt);
++  }
++  if (cursor < interval.endAt) free.push({ startAt: cursor, endAt: interval.endAt });
++  return free;
++}
++
++/**
++ * 在每个空闲区间按 15 分钟枚举，并补充首尾及偏好边界。
++ * 对齐到分钟而不是把任务时长向上取整，避免精确预约被漏掉。
++ */
++export function candidateStarts(
++  interval: TimeRange,
++  durationMs: number,
++  busy: readonly TimeRange[],
++  anchors: readonly number[] = [],
++): number[] {
++  if (durationMs <= 0 || interval.startAt >= interval.endAt) return [];
++  const result = new Set<number>();
++  for (const gap of freeRanges(interval, busy)) {
++    const first = Math.ceil(gap.startAt / MINUTE) * MINUTE;
++    const last = Math.floor((gap.endAt - durationMs) / MINUTE) * MINUTE;
++    if (last < first) continue;
++    for (let start = first; start <= last; start += 15 * MINUTE) result.add(start);
++    result.add(last);
++    for (const anchor of anchors) {
++      const clamped = Math.min(last, Math.max(first, Math.ceil(anchor / MINUTE) * MINUTE));
++      result.add(clamped);
++    }
++  }
++  return [...result].sort((a, b) => a - b);
++}

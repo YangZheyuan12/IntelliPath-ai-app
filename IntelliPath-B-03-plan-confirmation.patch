@@ -1,0 +1,1618 @@
+diff --git a/docs/B-PLANNING-COMMIT.md b/docs/B-PLANNING-COMMIT.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..93e2e80fda4f52e3699fdf425de17654d6d0ccc5
+--- /dev/null
++++ b/docs/B-PLANNING-COMMIT.md
+@@ -0,0 +1,47 @@
++# Member B — 第三阶段：计划确认与保存
++
++## 目标与边界
++
++基于第一阶段硬约束排程、第二阶段优先级/候选时间/整计划评分，在现有最短闭环中实现“草稿 → 用户选择或调整 → 复核 → 原子确认 → 重启可读取”。本阶段不实现动态重排、不接入新的 A/C/D 服务、不修改 v1.1.0 公共契约。
++
++## 数据流
++
++1. `PlanningService.propose(request)` 生成方案，通过注入的 `PlanningRepository` 持久化原始请求和草稿。存储前去除候选的证据摘要及运行时原始证据字段。引擎仍为纯计算；生产 bootstrap 注入 IndexedDB 仓储。
++2. 页面可选择已生成的备选方案，或者在画布上移动时间；后者必须保持任务集合、任务 ID、slot ID、原始时长不变。调用 `reviewDraft` 复用已有硬约束与评分逻辑，失败时保持原草稿。
++3. `PlanCommitService.commit(proposal, command)` 读取客户端本地的已存草稿（不是信任 UI 发来的评分或约束）。通过 `CommitPlanCommand` 验证 userId、planId、proposalId、expectedPlanRevision、contractVersion、alternativeId 和幂等键。如果显式指定 alternativeId，使用仓储中原始备选；如果没有，使用提交草稿的时间选择并复核。仅命令调用可用 `commitStored(command)`，无 alternativeId 时使用原始推荐草稿。
++4. 仓储在同一 Dexie 读写事务中检查幂等记录、当前时间轴、重新验证原始输入及现时约束，再保存：
++   - `PlanningRecord` 状态 confirmed、完整确认回执、原始请求与草稿；
++   - 新增的 `TimeSlot[]`（不覆盖其他条目）；
++   - 回执里的 `PlanCommittedEvent` 与稳定的 `ReminderPayload[]`。
++5. 事务成功后，既有最短闭环向提醒执行端发送回执的 payload。提醒执行失败属于降级，不回滚已确认的计划。重复使用原确认命令及选择会返回同一回执、事件 ID、槽位 ID、提醒 ID。
++6. 计划页面将 confirmed 方案设为当前状态，并刷新时间轴。启动时查询当天已确认计划，展示最近一份；时间轴仍显示所有已保存的时间段。
++
++## 规则与异常
++
++- 不确认含阻断性约束或缺少任务的草稿；不允许时间窗、休息、资源、出行、依赖、恢复间隔、时间轴冲突以及时长变化。
++- 确认时检查真实当前时间和上下文有效期。已过去的任务、过期上下文需重新生成。复核不额外叠加生成阶段的 5 分钟准备时间。
++- 同一用户/同一幂等键/同一选择可安全重放；相同键不同内容、已确认计划的新确认命令或同一候选的第二份初次计划被拒绝。
++- 并发确认冲突由 IndexedDB 事务内读取最新时间轴阻止，任何一项写入失败时整体回滚。
++- UI 手动调整只存在本次页面内存，确认结果才是正式保存的版本；演示 fixture 不可作为真实方案写入数据库。
++- 初次确认仍使用生成方案的 revision（1），不是新版本。后续重排才更新 revision。
++
++## 存储与接口
++
++`planningRecords` 为新增 B 内部表，数据库从 v12 升级至 v13。迁移仅增加表和索引，不清除 A、D 或时间轴旧表。团队合并前需协调数据库版本，已打开 v13 的旧数据库不应直接用 v12 程序覆盖或降级。
++
++内部类型见 `src/domain/planningPersistence.ts`，实现见 `src/repositories/IndexedDbPlanningRepository.ts`。服务提供 `getPlan(query: PlanQuery)`、`listConfirmedPlans(userId, date)`、`commitStored(command: CommitPlanCommand)`，为后续公共 PlanningPort 适配及重排提供基础；本阶段保留既有 DTO 和最短闭环，尚未实现完整跨模块 ContractResult 端口。
++
++## 验证
++
++```sh
++npx vitest run src/services/planning src/services/demo/__tests__/ShortestLoopService.test.ts src/repositories/__tests__/dbMigration.test.ts
++npm run verify
++```
++
++重点测试：持久化原始草稿、正确选择备选、手动修改复核和重评分、幂等重放、跨实例读取、候选/版本/用户校验、并发冲突、事务回滚、v12→v13迁移及提醒失败降级。
++
++## 后续工作
++
++- 第四阶段：从已保存的正式计划及其 revision 处理变化事件，保留已完成/进行中/固定任务，按影响范围重新排程；用户确认新方案后原子更新原计划及时间轴，而非新建重复的初次计划。
++- 未实现草稿编辑恢复、完整历史计划选择界面、C 端可靠投递/后台重试、云同步与已有备份导出对 planningRecords 的支持。当前架构可复用稳定提醒回执，但不存在跨 IndexedDB 与 Android 的分布式原子事务。
++- A 候选变化及 C/D 新环境/个人快照实时感知在后续联调实现；本阶段确认依赖已存快照及其有效期和事务内时间轴。
+diff --git a/src/domain/planningPersistence.ts b/src/domain/planningPersistence.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..ed9247f6ef749d85caaa9e94a2fadb5a5099191d
+--- /dev/null
++++ b/src/domain/planningPersistence.ts
+@@ -0,0 +1,47 @@
++import type { CommitPlanCommand, PlannedTaskSlot, PlanCommittedEvent, PlanningRequest, PlanProposal, ReminderPayload } from './contracts';
++import type { TimeSlot } from './types';
++
++/** B 内部持久化模型，不扩展四模块公共 DTO。 */
++export interface PlanCommitReceipt {
++  event: PlanCommittedEvent;
++  timeSlots: TimeSlot[];
++  reminderPayloads: ReminderPayload[];
++}
++
++export interface PlanConfirmation {
++  fingerprint: string;
++  receipt: PlanCommitReceipt;
++}
++
++export interface PlanningRecord {
++  id: string; // planId
++  userId: string;
++  date: string;
++  status: 'draft' | 'confirmed';
++  /** 不可变的生成基线，供确认复核、版本追溯及后续重排使用。 */
++  request: PlanningRequest;
++  proposal: PlanProposal;
++  idempotencyKey?: string;
++  confirmation?: PlanConfirmation;
++}
++
++export interface DraftSelection {
++  fingerprint: string;
++  slots: PlannedTaskSlot[];
++  alternativeId?: string;
++}
++
++/**
++ * 同一事务读取草稿/当前时间轴、执行纯同步复核、写入确认计划与新增槽位。
++ * select/prepare 不应调用外部模块或进行异步 I/O。
++ */
++export interface PlanningRepository {
++  addDraft(record: PlanningRecord): Promise<void>;
++  get(userId: string, planId: string): Promise<PlanningRecord | undefined>;
++  listConfirmedByDate(userId: string, date: string): Promise<PlanningRecord[]>;
++  commit(
++    command: CommitPlanCommand,
++    select: (record: PlanningRecord) => DraftSelection,
++    prepare: (record: PlanningRecord, selection: DraftSelection, existing: TimeSlot[]) => PlanCommitReceipt,
++  ): Promise<PlanCommitReceipt>;
++}
+diff --git a/src/pages/ChangePreviewPage.tsx b/src/pages/ChangePreviewPage.tsx
+index 565f630f5bed08ea29ff4397c63315261e54ad35..48941e1442486238ea28f7659dfda59e4fb4c248 100644
+--- a/src/pages/ChangePreviewPage.tsx
++++ b/src/pages/ChangePreviewPage.tsx
+@@ -42,7 +42,10 @@ export function ChangePreviewPage() {
+       pushToast('已确认的计划不能直接覆盖，请回到计划页重新生成草案', 'error');
+       return;
+     }
+-    applyAlternative(selected.id);
++    if (!applyAlternative(selected.id)) {
++      pushToast(usePlanningStore.getState().error ?? '无法采用当前预演方案', 'error');
++      return;
++    }
+     pushToast('已采用预演方案，回到计划页确认后才会生效');
+     navigate('/planning');
+   };
+diff --git a/src/pages/PlanningPage.tsx b/src/pages/PlanningPage.tsx
+index e7640ead4fa93fea520bd28a77deadb0a8ee2de4..03997915161587cf3b6c6b569815b6a9381f3cbd 100644
+--- a/src/pages/PlanningPage.tsx
++++ b/src/pages/PlanningPage.tsx
+@@ -9,8 +9,9 @@ import { useUiStore } from '@/store/useUiStore';
+ import { useDayStore } from '@/store/useDayStore';
+ import { useRangeStore } from '@/store/useRangeStore';
+ import { monthGrid, monthLabel, toMonthKey, weekKeys, weekdayLabel } from '@/utils/date';
+-import type { ConstraintViolation, PlanProposal, PlannedTaskSlot } from '@/domain/contracts';
++import type { ConstraintViolation, PlanProposal, PlannedTaskSlot, PlanningRequest } from '@/domain/contracts';
+ import type { TimeSlot } from '@/domain/types';
++import { unixToLocalMinute } from '@/services/planning';
+ 
+ type ViewMode = 'canvas' | 'week' | 'calendar';
+ type CanvasNode = {
+@@ -30,11 +31,6 @@ const DAY_START = 7 * 60;
+ const DAY_END = 22 * 60;
+ const PX_PER_MIN = 1.04;
+ 
+-function minutesFromTimestamp(value: number) {
+-  const date = new Date(value);
+-  return date.getHours() * 60 + date.getMinutes();
+-}
+-
+ function formatMinute(value: number) {
+   const hours = Math.floor(value / 60).toString().padStart(2, '0');
+   const minutes = (value % 60).toString().padStart(2, '0');
+@@ -46,12 +42,12 @@ function formatDate(dateKey: string) {
+   return `${Number(month)}月${Number(date)}日`;
+ }
+ 
+-function proposalNodes(proposal: PlanProposal): CanvasNode[] {
++function proposalNodes(proposal: PlanProposal, request?: PlanningRequest | null): CanvasNode[] {
+   const tasks = proposal.slots.map((slot: PlannedTaskSlot): CanvasNode => ({
+     id: slot.slotId,
+     content: slot.content,
+-    startMin: minutesFromTimestamp(slot.startAt),
+-    endMin: minutesFromTimestamp(slot.endAt),
++    startMin: unixToLocalMinute(slot.startAt, proposal.date, proposal.timeZone),
++    endMin: unixToLocalMinute(slot.endAt, proposal.date, proposal.timeZone),
+     kind: 'task',
+     location: slot.location?.label,
+     resource: slot.reasons.find((reason) => reason.includes('电脑')) ? '电脑 + 网络' : undefined,
+@@ -65,7 +61,19 @@ function proposalNodes(proposal: PlanProposal): CanvasNode[] {
+     { id: 'fixed-class', content: '数据结构 · 固定课程', startMin: 8 * 60, endMin: 9 * 60 + 40, kind: 'fixed', location: '教学楼 A203' },
+     { id: 'travel-library', content: '步行到图书馆', startMin: 9 * 60 + 40, endMin: 10 * 60, kind: 'travel', location: '教学楼 → 图书馆' },
+   ];
+-  return [...demoNodes, ...tasks].sort((a, b) => a.startMin - b.startMin);
++  const fixed: CanvasNode[] = request ? [
++    ...request.existingSlots.map((slot): CanvasNode => ({
++      id: `existing:${slot.id}`, content: '已有时间段', kind: 'fixed',
++      startMin: unixToLocalMinute(slot.startAt, proposal.date, proposal.timeZone),
++      endMin: unixToLocalMinute(slot.endAt ?? slot.startAt + 30 * 60_000, proposal.date, proposal.timeZone),
++    })),
++    ...request.confirmedTravel.map((route): CanvasNode => ({
++      id: `travel:${route.id}`, content: '已确认出行', kind: 'travel',
++      startMin: unixToLocalMinute(route.departAt, proposal.date, proposal.timeZone),
++      endMin: unixToLocalMinute(route.arriveAt, proposal.date, proposal.timeZone),
++    })),
++  ].filter((node) => node.startMin < node.endMin) : proposal.status === 'confirmed' ? [] : demoNodes;
++  return [...fixed, ...tasks].sort((a, b) => a.startMin - b.startMin);
+ }
+ 
+ function timeSlotNode(slot: TimeSlot): CanvasNode {
+@@ -97,8 +105,9 @@ function violationLabel(code: ConstraintViolation['code']) {
+ export function PlanningPage() {
+   const navigate = useNavigate();
+   const proposal = usePlanningStore((state) => state.proposal);
+-  const loadFixture = usePlanningStore((state) => state.loadFixture);
++  const loadSavedOrFixture = usePlanningStore((state) => state.loadSavedOrFixture);
+   const plannedCandidate = usePlanningStore((state) => state.plannedCandidate);
++  const planningRequest = usePlanningStore((state) => state.planningRequest);
+   const planningLoading = usePlanningStore((state) => state.loading);
+   const planningError = usePlanningStore((state) => state.error);
+   const generateFromCandidate = usePlanningStore((state) => state.generateFromCandidate);
+@@ -117,12 +126,12 @@ export function PlanningPage() {
+   const [aiBusy, setAiBusy] = useState(false);
+ 
+   useEffect(() => {
+-    if (!proposal) loadFixture();
+-  }, [loadFixture, proposal]);
++    if (!proposal) void loadSavedOrFixture(today);
++  }, [loadSavedOrFixture, proposal, today]);
+ 
+   useEffect(() => {
+-    if (proposal) setNodes(proposalNodes(proposal));
+-  }, [proposal]);
++    if (proposal) setNodes(proposalNodes(proposal, planningRequest));
++  }, [proposal, planningRequest]);
+ 
+   const dateLabel = proposal ? formatDate(proposal.date) : '今天';
+   const taskNodes = useMemo(() => nodes.filter((node) => node.kind === 'task'), [nodes]);
+@@ -141,7 +150,7 @@ export function PlanningPage() {
+   const displayNodesForDate = (dateKey: string): CanvasNode[] => {
+     const persisted = rangeSlots.filter((slot) => slot.date === dateKey).map(timeSlotNode);
+     const draft = proposal?.date === dateKey
+-      ? proposal.slots.filter((slot) => !persisted.some((item) => item.content === slot.content)).map((slot) => proposalNodes({ ...proposal, slots: [slot] }).find((item) => item.kind === 'task')).filter((item): item is CanvasNode => Boolean(item))
++      ? proposal.slots.filter((slot) => !persisted.some((item) => item.id === slot.slotId)).map((slot) => proposalNodes({ ...proposal, slots: [slot] }, planningRequest).find((item) => item.kind === 'task')).filter((item): item is CanvasNode => Boolean(item))
+       : [];
+     return [...persisted, ...draft].sort((a, b) => a.startMin - b.startMin);
+   };
+@@ -152,11 +161,11 @@ export function PlanningPage() {
+     const duration = node.endMin - node.startMin;
+     const startMin = Math.max(DAY_START, Math.min(DAY_END - duration, node.startMin + delta));
+     const endMin = startMin + duration;
+-    setNodes((current) => current.map((item) => {
+-      if (item.id !== id || item.kind !== 'task') return item;
+-      return { ...item, startMin, endMin };
+-    }));
+-    updateDraftSlotTime(id, startMin, endMin);
++    if (!updateDraftSlotTime(id, startMin, endMin)) {
++      pushToast(usePlanningStore.getState().error ?? '不能调整当前计划', 'error');
++    } else {
++      setSelected(null);
++    }
+   };
+ 
+   const handleDrop = (event: React.DragEvent<HTMLDivElement>) => {
+@@ -169,10 +178,10 @@ export function PlanningPage() {
+     if (!node || node.kind !== 'task') return;
+     const duration = node.endMin - node.startMin;
+     const startMin = Math.max(DAY_START, Math.min(DAY_END - duration, snappedMinute));
+-    setNodes((current) => current.map((item) => item.id === id ? { ...item, startMin, endMin: startMin + duration } : item));
+-    updateDraftSlotTime(id, startMin, startMin + duration);
++    const changed = updateDraftSlotTime(id, startMin, startMin + duration);
+     setDraggingId(null);
+-    pushToast(`已吸附到 ${formatMinute(startMin)}，确认计划后生效`);
++    if (changed) pushToast(`已吸附到 ${formatMinute(startMin)}，确认计划后生效`);
++    else pushToast(usePlanningStore.getState().error ?? '不能调整当前计划', 'error');
+   };
+ 
+   const runAiPlan = async () => {
+@@ -194,8 +203,10 @@ export function PlanningPage() {
+ 
+   const savePlan = async () => {
+     try {
+-      await commitDraft();
+-      pushToast('计划已确认，时间段和提醒已保存');
++      const committed = await commitDraft();
++      if (committed.reminderRegistrations.some((registration) => registration.status !== 'scheduled')) {
++        pushToast('计划已确认，部分提醒未成功注册', 'error');
++      } else pushToast('计划已确认，时间段和提醒已保存');
+     } catch (error) {
+       pushToast(error instanceof Error ? error.message : '保存计划失败', 'error');
+     }
+@@ -225,9 +236,9 @@ export function PlanningPage() {
+         <section className="rounded-card border border-line bg-surface p-4">
+           <div className="flex items-start justify-between gap-3">
+             <div>
+-              <p className="text-caption font-medium text-accent">AI 排程草案</p>
++              <p className="text-caption font-medium text-accent">{proposal?.status === 'confirmed' ? '已确认计划' : plannedCandidate ? 'AI 排程草案' : '演示草案'}</p>
+               <h2 className="mt-1 text-lead font-semibold text-ink">先看关系，再决定是否确认</h2>
+-              <p className="mt-1 text-caption leading-5 text-ink-muted">已考虑固定课程、地点移动、电脑资源和你的专注时段。</p>
++              <p className="mt-1 text-caption leading-5 text-ink-muted">已根据输入的时间、资源、个人偏好和可核验条件生成安排。</p>
+             </div>
+             <button type="button" className="press flex min-h-tap items-center gap-1 rounded-pill bg-accent px-3 text-caption font-medium text-accent-fg" onClick={() => void runAiPlan()} disabled={aiBusy || planningLoading}><Icon name="sparkle" size={15} />{aiBusy || planningLoading ? '生成中…' : plannedCandidate ? '重新排一版' : '让 AI 排一版'}</button>
+           </div>
+@@ -244,7 +255,7 @@ export function PlanningPage() {
+             <div className="space-y-2">
+               {proposal.alternatives.map((alternative, index) => {
+                 const active = proposal.recommendedAlternativeId === alternative.id;
+-                return <button key={alternative.id} type="button" className={`press w-full rounded-card border p-3 text-left ${active ? 'border-accent bg-accent-soft' : 'border-line bg-surface'}`} onClick={() => { selectAlternative(alternative.id); pushToast(`已采用${index === 0 ? '推荐' : '备选'}方案，确认计划后生效`); }}>
++                return <button key={alternative.id} type="button" className={`press w-full rounded-card border p-3 text-left ${active ? 'border-accent bg-accent-soft' : 'border-line bg-surface'}`} disabled={planningLoading || proposal.status !== 'draft'} onClick={() => { if (selectAlternative(alternative.id)) pushToast(`已采用${index === 0 ? '推荐' : '备选'}方案，确认计划后生效`); }}>
+                   <div className="flex items-center justify-between gap-2"><span className="text-body font-medium text-ink">{index === 0 ? '推荐方案' : `备选方案 ${index}`}</span><span className="text-caption text-ink-muted">评分 {Math.round(alternative.score)}</span></div>
+                   <p className="mt-1 text-caption leading-5 text-ink-muted">{alternative.tradeOffs.join('；') || '保持当前任务顺序'}</p>
+                   {active && <span className="mt-2 inline-flex rounded-pill bg-accent px-2 py-1 text-caption text-accent-fg">当前采用</span>}
+@@ -310,7 +321,7 @@ export function PlanningPage() {
+                   const cardClass = node.kind === 'fixed' ? 'border-ink-faint bg-surface-sunken text-ink-muted' : node.kind === 'travel' ? 'border-accent/30 bg-accent-soft text-accent' : 'border-accent/40 bg-accent text-accent-fg';
+                   return (
+                     <div key={node.id} className="absolute left-3 right-3" style={{ top, height }}>
+-                      <div draggable={node.kind === 'task'} onDragStart={(event) => { event.dataTransfer.setData('text/plain', node.id); setDraggingId(node.id); }} onDragEnd={() => setDraggingId(null)} onClick={() => setSelected(node)} className={`press h-full cursor-grab overflow-hidden rounded-card border p-3 shadow-card transition-opacity ${cardClass} ${isDragging ? 'opacity-40' : 'opacity-100'}`}>
++                      <div draggable={node.kind === 'task' && proposal?.status === 'draft' && Boolean(plannedCandidate) && !planningLoading} onDragStart={(event) => { event.dataTransfer.setData('text/plain', node.id); setDraggingId(node.id); }} onDragEnd={() => setDraggingId(null)} onClick={() => setSelected(node)} className={`press h-full cursor-grab overflow-hidden rounded-card border p-3 shadow-card transition-opacity ${cardClass} ${isDragging ? 'opacity-40' : 'opacity-100'}`}>
+                         <div className="flex items-start justify-between gap-2"><div className="min-w-0"><p className="truncate text-body font-medium">{node.content}</p><p className="mt-1 text-caption opacity-80">{formatMinute(node.startMin)} — {formatMinute(node.endMin)}</p></div>{node.kind === 'task' && <Icon name="grip" size={16} />}</div>
+                         {node.location && <p className="mt-2 truncate text-caption opacity-80">{node.kind === 'travel' ? '↗ ' : '⌖ '}{node.location}</p>}
+                       </div>
+@@ -325,7 +336,7 @@ export function PlanningPage() {
+ 
+         <div className="grid grid-cols-2 gap-2">
+           <button type="button" className="press rounded-card border border-line bg-surface py-3 text-body font-medium text-ink" onClick={() => navigate('/planning/travel')}>协定出行</button>
+-          <button type="button" className="press rounded-card bg-accent py-3 text-body font-medium text-accent-fg disabled:opacity-50" onClick={() => void savePlan()} disabled={planningLoading || proposal?.status === 'confirmed' || hasConflict}>{proposal?.status === 'confirmed' ? '计划已确认' : hasConflict ? '先处理冲突' : planningLoading ? '保存中…' : '确认计划'}</button>
++          <button type="button" className="press rounded-card bg-accent py-3 text-body font-medium text-accent-fg disabled:opacity-50" onClick={() => void savePlan()} disabled={planningLoading || !plannedCandidate || proposal?.status !== 'draft' || hasConflict}>{proposal?.status === 'confirmed' ? '计划已确认' : hasConflict ? '先处理冲突' : planningLoading ? '保存中…' : '确认计划'}</button>
+         </div>
+       </main>
+ 
+diff --git a/src/repositories/IndexedDbPlanningRepository.ts b/src/repositories/IndexedDbPlanningRepository.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..ce8277c9eed2270629da14210f503e55565c9e87
+--- /dev/null
++++ b/src/repositories/IndexedDbPlanningRepository.ts
+@@ -0,0 +1,80 @@
++import type { CommitPlanCommand } from '@/domain/contracts';
++import type { DraftSelection, PlanCommitReceipt, PlanningRecord, PlanningRepository } from '@/domain/planningPersistence';
++import type { TimeSlot } from '@/domain/types';
++import { DomainError, StorageError } from '@/domain/errors';
++import type { AppDatabase } from './db/DexieDatabase';
++
++export class IndexedDbPlanningRepository implements PlanningRepository {
++  constructor(private readonly db: AppDatabase) {}
++
++  async addDraft(record: PlanningRecord): Promise<void> {
++    try {
++      await this.db.planningRecords.add(record);
++    } catch (error) {
++      throw new StorageError('保存排程草稿失败', error);
++    }
++  }
++
++  async get(userId: string, planId: string): Promise<PlanningRecord | undefined> {
++    try {
++      const record = await this.db.planningRecords.get(planId);
++      return record?.userId === userId ? record : undefined;
++    } catch (error) {
++      throw new StorageError('读取计划失败', error);
++    }
++  }
++
++  async listConfirmedByDate(userId: string, date: string): Promise<PlanningRecord[]> {
++    try {
++      return await this.db.planningRecords.where('[userId+date]').equals([userId, date])
++        .filter((record) => record.status === 'confirmed').toArray();
++    } catch (error) {
++      throw new StorageError('读取当日正式计划失败', error);
++    }
++  }
++
++  async commit(
++    command: CommitPlanCommand,
++    select: (record: PlanningRecord) => DraftSelection,
++    prepare: (record: PlanningRecord, selection: DraftSelection, existing: TimeSlot[]) => PlanCommitReceipt,
++  ): Promise<PlanCommitReceipt> {
++    try {
++      return await this.db.transaction('rw', this.db.planningRecords, this.db.timeSlots, async () => {
++        const record = await this.db.planningRecords.get(command.planId);
++        if (!record || record.userId !== command.userId) throw new DomainError('找不到当前用户的排程草稿');
++        const selection = select(record);
++        if (record.status === 'confirmed') {
++          if (record.idempotencyKey === command.meta.idempotencyKey
++            && record.confirmation?.fingerprint === selection.fingerprint) return record.confirmation.receipt;
++          throw new DomainError('计划已确认，重复提交或提交内容冲突');
++        }
++        // 同用户不同计划不能复用同一个幂等键（数据库唯一复合索引兜底）。
++        const duplicate = await this.db.planningRecords.where('[userId+idempotencyKey]')
++          .equals([command.userId, command.meta.idempotencyKey]).first();
++        if (duplicate) throw new DomainError('确认幂等键已被其他计划使用');
++        // 一个已确认候选只能初次安排一次。修改原计划交给重排，而非创建第二份日程。
++        const candidateIds = new Set(record.request.tasks.map((task) => task.candidateId));
++        const confirmed = await this.db.planningRecords.where('[userId+status]').equals([command.userId, 'confirmed']).toArray();
++        if (confirmed.some((row) => row.request.tasks.some((task) => candidateIds.has(task.candidateId)))) {
++          throw new DomainError('任务已经存在于已确认计划，请通过重排调整');
++        }
++
++        // 同一次写事务内读取时间轴，杜绝两个确认请求先各自检查、再同时写入的竞态。
++        const existing = await this.db.timeSlots.where('date').equals(record.date).toArray();
++        const receipt = prepare(record, selection, existing);
++        // 不可覆盖任何已有的槽位 ID（包括其他日期、软删除或其他计划）。
++        await this.db.timeSlots.bulkAdd(receipt.timeSlots);
++        await this.db.planningRecords.put({
++          ...record,
++          status: 'confirmed',
++          idempotencyKey: command.meta.idempotencyKey,
++          confirmation: { fingerprint: selection.fingerprint, receipt },
++        });
++        return receipt;
++      });
++    } catch (error) {
++      if (error instanceof DomainError) throw error;
++      throw new StorageError('计划确认写入失败，事务已回滚', error);
++    }
++  }
++}
+diff --git a/src/repositories/__tests__/dbMigration.test.ts b/src/repositories/__tests__/dbMigration.test.ts
+index 743088a9989639476d198e66e580e0a6c8675504..149d287aafd4bcaf15e56d65bc584506c6e4b0d2 100644
+--- a/src/repositories/__tests__/dbMigration.test.ts
++++ b/src/repositories/__tests__/dbMigration.test.ts
+@@ -2,7 +2,8 @@ import 'fake-indexeddb/auto';
+ import { describe, expect, it } from 'vitest';
+ import Dexie from 'dexie';
+ import { AppDatabase } from '@/repositories/db/DexieDatabase';
+-import { DB_VERSION } from '@/repositories/db/schema';
++import { DB_VERSION, STORES } from '@/repositories/db/schema';
++import { confirmedTaskCandidateFixture } from '@/domain/contracts/__fixtures__';
+ import { makeInspiration, makeSlot } from '@/services/__tests__/fixtures';
+ 
+ /**
+@@ -88,16 +89,37 @@ async function makeV4(): Promise<string> {
+   return name;
+ }
+ 
+-describe('Dexie v1 → v12 迁移', () => {
+-  it('当前 schema 版本号是 12', () => {
+-    expect(DB_VERSION).toBe(12);
++describe('Dexie v1 → v13 迁移', () => {
++  it('当前 schema 版本号是 13', () => {
++    expect(DB_VERSION).toBe(13);
++  });
++
++  it('v12 → v13 新增计划表，同时保留 A/D 及已有时间轴', async () => {
++    const name = `migration-v12-${counter++}`;
++    const legacy = new Dexie(name);
++    const stores = Object.fromEntries(Object.entries(STORES).filter(([key]) => key !== 'planningRecords'));
++    legacy.version(12).stores(stores);
++    await legacy.open();
++    await legacy.table('timeSlots').put(makeSlot({ id: 'legacy-slot', date: '2027-01-15' }));
++    await legacy.table('taskCandidates').put(confirmedTaskCandidateFixture);
++    await legacy.table('executionRecords').put({ id: 'legacy-execution', sourceEventId: 'legacy-event' });
++    legacy.close();
++    const db = new AppDatabase(name);
++    try {
++      await db.open();
++      expect(db.verno).toBe(13);
++      expect(await db.planningRecords.count()).toBe(0);
++      expect(await db.timeSlots.get('legacy-slot')).toBeDefined();
++      expect(await db.taskCandidates.get(confirmedTaskCandidateFixture.id)).toEqual(confirmedTaskCandidateFixture);
++      expect(await db.executionRecords.get('legacy-execution')).toBeDefined();
++    } finally { db.close(); await db.delete(); }
+   });
+ 
+   it('v1 的三个老表（items / tasks / days）数据全部保留', async () => {
+     const db = new AppDatabase(await makeV1());
+     await db.open();
+ 
+-    expect(db.verno).toBe(12);
++    expect(db.verno).toBe(13);
+ 
+     const items = await db.items.toArray();
+     const tasks = await db.tasks.toArray();
+@@ -152,11 +174,11 @@ describe('Dexie v1 → v12 迁移', () => {
+     db.close();
+   });
+ 
+-  it('全新安装（无老库）直接用当前版本建库，十八张表齐全', async () => {
++  it('全新安装（无老库）直接用当前版本建库，十九张表齐全', async () => {
+     const db = new AppDatabase(`fresh-install-${counter++}`);
+     await db.open();
+ 
+-    expect(db.verno).toBe(12);
++    expect(db.verno).toBe(13);
+     expect(db.tables.map((table) => table.name).sort()).toEqual([
+       'account',
+       'aiAnalyses',
+@@ -168,6 +190,7 @@ describe('Dexie v1 → v12 迁移', () => {
+       'itemImages',
+       'items',
+       'pinCompletions',
++      'planningRecords',
+       'routineCompletions',
+       'routines',
+       'selfStatus',
+@@ -190,7 +213,7 @@ describe('Dexie v1 → v12 迁移', () => {
+     const db = new AppDatabase(await makeV4());
+     await db.open();
+ 
+-    expect(db.verno).toBe(12);
++    expect(db.verno).toBe(13);
+     expect(db.tables.map((table) => table.name)).toContain('taskImages');
+ 
+     const images = await db.itemImages.toArray();
+@@ -219,7 +242,7 @@ describe('Dexie v1 → v12 迁移', () => {
+     const db = new AppDatabase(await makeV4());
+     await db.open();
+ 
+-    expect(db.verno).toBe(12);
++    expect(db.verno).toBe(13);
+     expect(db.tables.map((table) => table.name)).toContain('syncMeta');
+ 
+     await db.syncMeta.put({
+diff --git a/src/repositories/db/DexieDatabase.ts b/src/repositories/db/DexieDatabase.ts
+index 30dceefe9d473929dbf5eae614aa4119812bc7a0..1855c9f2bc2817e884fd9d5cb0e002931ac2de8b 100644
+--- a/src/repositories/db/DexieDatabase.ts
++++ b/src/repositories/db/DexieDatabase.ts
+@@ -14,6 +14,7 @@ import type {
+   TimeSlot,
+ } from '@/domain/types';
+ import type { ExecutionRecord, TaskCandidate } from '@/domain/contracts';
++import type { PlanningRecord } from '@/domain/planningPersistence';
+ import type { SyncMetaTable } from './schema';
+ import { DB_NAME, DB_VERSION, STORES } from './schema';
+ 
+@@ -46,6 +47,8 @@ export class AppDatabase extends Dexie {
+   taskCandidates!: EntityTable<TaskCandidate, 'id'>;
+   /** D 模块权威保存的执行事实。 */
+   executionRecords!: EntityTable<ExecutionRecord, 'id'>;
++  /** B 模块本地计划记录与确认幂等回执。 */
++  planningRecords!: EntityTable<PlanningRecord, 'id'>;
+ 
+   constructor(name: string = DB_NAME) {
+     super(name);
+diff --git a/src/repositories/db/schema.ts b/src/repositories/db/schema.ts
+index a910ff3aa154473c36db23dafc5440e2c35adbeb..72baee3d116eb5a947ed105425ed909691cd3d00 100644
+--- a/src/repositories/db/schema.ts
++++ b/src/repositories/db/schema.ts
+@@ -26,7 +26,7 @@ import type { SyncState } from '@/domain/sync';
+ import type { ExecutionRecord, TaskCandidate } from '@/domain/contracts';
+ 
+ export const DB_NAME = 'daily-schedule';
+-export const DB_VERSION = 12;
++export const DB_VERSION = 13;
+ 
+ export interface ItemTable extends Item {}
+ export interface TaskTable extends Task {}
+@@ -96,6 +96,7 @@ export const SYNC_STATE_KEY = 'state';
+  * `commonTasks` 表已随「常用任务」功能下线而废弃，schema **保留空表**（版本红线同上）。
+  * v12 变更（IntelliPath 四模块骨架）：新增 `taskCandidates`（A 权威保存待确认任务）与
+  * `executionRecords`（D 权威保存执行事实，sourceEventId 唯一以支持事件幂等消费）。
++ * v13 变更（B 模块）：新增本地 planningRecords，初始草稿、确认事件和幂等键与时间轴同库。
+  */
+ export const STORES = {
+   items: '&id, date, sectionId, parentId, [date+sectionId], deletedAt, updatedAt',
+@@ -116,6 +117,7 @@ export const STORES = {
+   aiAnalyses: '&id, generatedAt',
+   taskCandidates: '&id, reviewStatus, confirmedAt',
+   executionRecords: '&id, &sourceEventId, taskId, planId, actualActionAt',
++  planningRecords: '&id, userId, [userId+date], [userId+status], &[userId+idempotencyKey]',
+ } as const;
+ 
+ export type StoreName = keyof typeof STORES;
+diff --git a/src/services/demo/ShortestLoopService.ts b/src/services/demo/ShortestLoopService.ts
+index 881271a4143c4a0c4e1dc8710db730e39f2ca972..782c846fa92e3eb20e1ae3deb51dedd7bb99ca69 100644
+--- a/src/services/demo/ShortestLoopService.ts
++++ b/src/services/demo/ShortestLoopService.ts
+@@ -12,6 +12,7 @@ import type {
+   PersonalContextProvider,
+   PlanCommittedEvent,
+   PlanProposal,
++  PlanningRequest,
+   ReminderPayload,
+   ReminderExecutorPort,
+   ReminderRegistration,
+@@ -42,6 +43,7 @@ export interface PlannedLoopResult {
+   candidate: ConfirmedTaskCandidate;
+   taskId: string;
+   proposal: PlanProposal;
++  planningRequest: PlanningRequest;
+ }
+ 
+ export interface CommittedLoopResult extends PlannedLoopResult {
+@@ -142,17 +144,17 @@ export class ShortestLoopService {
+       planId: slot.planId,
+       revision: slot.sourcePlanRevision,
+       date: slot.date,
+-      startAt: localMinuteToUnix(input.date, slot.startMin, input.timeZone),
++      startAt: localMinuteToUnix(slot.date, slot.startMin, slot.timeZone ?? input.timeZone),
+       endAt: localMinuteToUnix(
+-        input.date,
++        slot.date,
+         slot.endMin > slot.startMin ? slot.endMin : slot.startMin + 30,
+-        input.timeZone,
++        slot.timeZone ?? input.timeZone,
+       ),
+       movable: true,
+     }));
+     const taskId = this.deps.newId('task');
+     const { evidence, ...candidateSnapshot } = candidate;
+-    const proposal = await this.deps.planning.propose({
++    const planningRequest: PlanningRequest = {
+       meta: planningMeta,
+       userId: input.userId,
+       date: input.date,
+@@ -168,8 +170,9 @@ export class ShortestLoopService {
+       personalContext,
+       contextSnapshot,
+       confirmedTravel: [],
+-    });
+-    return { candidate, taskId, proposal };
++    };
++    const proposal = await this.deps.planning.propose(planningRequest);
++    return { candidate, taskId, proposal, planningRequest };
+   }
+ 
+   async commitPlan(
+@@ -196,19 +199,29 @@ export class ShortestLoopService {
+     });
+     const reminderRegistrations: ReminderRegistration[] = [];
+     for (const payload of result.reminderPayloads) {
+-      const registration = unwrap(await this.deps.reminderExecutor.execute({
+-        type: 'schedule',
+-        meta: {
+-          ...this.deps.createMeta('B', commitMeta.correlationId),
+-          idempotencyKey: `schedule-reminder:${payload.reminderId}:${payload.planRevision}`,
+-        },
+-        expectedPlanRevision: payload.planRevision,
+-        payload,
+-      }));
+-      reminderRegistrations.push(registration);
++      try {
++        const registration = unwrap(await this.deps.reminderExecutor.execute({
++          type: 'schedule',
++          meta: {
++            ...this.deps.createMeta('B', commitMeta.correlationId),
++            idempotencyKey: `schedule-reminder:${payload.reminderId}:${payload.planRevision}`,
++          },
++          expectedPlanRevision: payload.planRevision,
++          payload,
++        }));
++        reminderRegistrations.push(registration);
++      } catch {
++        // B 已原子确认计划，C 的外部提醒失败不能让页面误报保存失败。
++        // 稳定的 reminderId / payload 已保存在回执中，可用同一命令重试。
++        reminderRegistrations.push({
++          reminderId: payload.reminderId, status: 'degraded', degradedReason: 'unknown',
++          warnings: ['计划已保存，但提醒注册失败，请稍后重试'],
++        });
++      }
+     }
+     return {
+       ...planned,
++      proposal: result.event.plan,
+       committed: result.event,
+       timeSlots: result.timeSlots,
+       reminderRegistrations,
+diff --git a/src/services/demo/__tests__/ShortestLoopService.test.ts b/src/services/demo/__tests__/ShortestLoopService.test.ts
+index 32cd6878f69e9423dad73ec387dc48d730280122..625bf32b1c8ea420792baedfbaea98c4312db35f 100644
+--- a/src/services/demo/__tests__/ShortestLoopService.test.ts
++++ b/src/services/demo/__tests__/ShortestLoopService.test.ts
+@@ -1,10 +1,11 @@
+ import 'fake-indexeddb/auto';
+-import { afterEach, describe, expect, it } from 'vitest';
++import { afterEach, describe, expect, it, vi } from 'vitest';
+ import type { ContractProducer } from '@/domain/contracts';
+ import type { TimeSlot } from '@/domain/types';
+ import { AppDatabase } from '@/repositories/db/DexieDatabase';
+ import { IndexedDbTaskCandidateRepository } from '@/repositories/IndexedDbTaskCandidateRepository';
+ import { IndexedDbExecutionRecordRepository } from '@/repositories/IndexedDbExecutionRecordRepository';
++import { IndexedDbPlanningRepository } from '@/repositories/IndexedDbPlanningRepository';
+ import { IndexedDbTimeSlotRepository } from '@/repositories/IndexedDbTimeSlotRepository';
+ import { createFixedClock } from '@/services/clock';
+ import { IntakeService } from '@/services/intake';
+@@ -32,7 +33,7 @@ afterEach(async () => {
+   }));
+ });
+ 
+-function createHarness() {
++function createHarness(failReminder = false) {
+   const now = Date.parse('2026-12-26T02:00:00Z'); // 上海时间 10:00
+   const clock = createFixedClock(now);
+   const db = new AppDatabase(`shortest-loop-${dbCounter++}`);
+@@ -40,6 +41,7 @@ function createHarness() {
+   const candidates = new IndexedDbTaskCandidateRepository(db);
+   const executions = new IndexedDbExecutionRecordRepository(db);
+   const timeSlots = new IndexedDbTimeSlotRepository(db);
++  const plans = new IndexedDbPlanningRepository(db);
+   let id = 0;
+   const newId = (prefix: string) => `${prefix}-${++id}`;
+   const metaFactories: Record<ContractProducer, ReturnType<typeof createContractMetaFactory>> = {
+@@ -52,6 +54,7 @@ function createHarness() {
+     metaFactories[producer](correlationId);
+   const intake = new IntakeService(candidates, clock);
+   const reminders = new MemoryReminderExecutor();
++  if (failReminder) vi.spyOn(reminders, 'execute').mockRejectedValueOnce(new Error('模拟原生提醒失败'));
+   const service = new ShortestLoopService({
+     clock,
+     newId,
+@@ -60,17 +63,17 @@ function createHarness() {
+     intake,
+     context: new DemoContextProvider(),
+     personalContext: new DemoPersonalContextProvider(),
+-    planning: new PlanningService(new MvpPlanningEngine({ newId, now: () => now })),
+-    planCommit: new PlanCommitService(timeSlots, clock, newId),
++    planning: new PlanningService(new MvpPlanningEngine({ newId, now: () => now }), plans),
++    planCommit: new PlanCommitService(plans, clock, newId),
+     reminderExecutor: reminders,
+     executionLearning: new ExecutionLearningService(executions, () => createMeta('D')),
+     timeSlots,
+   });
+-  return { service, candidates, executions, timeSlots, now };
++  return { service, candidates, executions, timeSlots, now, plans };
+ }
+ 
+ describe('第三部分最短闭环', () => {
+-  it('拖动后超出截止时间或重复提交发生冲突时不写入', async () => {
++  it('拖动后超出截止时间不写入，同一确认命令重复提交返回原回执', async () => {
+     const harness = createHarness();
+     const candidate = await harness.service.discoverFromText('复习课程', 'student-1');
+     const planned = await harness.service.approveAndPlan({ candidateId: candidate.id, date: '2026-12-26', timeZone: 'Asia/Shanghai', userId: 'student-1' });
+@@ -78,8 +81,25 @@ describe('第三部分最短闭环', () => {
+     invalid.candidate.timeWindow.latestEnd = invalid.proposal.slots[0].endAt - 1;
+     await expect(harness.service.commitPlan(invalid, 'Asia/Shanghai')).rejects.toThrow('允许时段');
+     expect(await harness.timeSlots.listByDate('2026-12-26')).toHaveLength(0);
+-    await harness.service.commitPlan(planned, 'Asia/Shanghai');
+-    await expect(harness.service.commitPlan(planned, 'Asia/Shanghai')).rejects.toThrow('冲突');
++    const committed = await harness.service.commitPlan(planned, 'Asia/Shanghai');
++    const replay = await harness.service.commitPlan(planned, 'Asia/Shanghai');
++    expect(replay.committed).toEqual(committed.committed);
++    expect(replay.reminderPayloads).toEqual(committed.reminderPayloads);
++    expect(await harness.timeSlots.listByDate('2026-12-26')).toHaveLength(1);
++  });
++  it('提醒注册失败不能回滚已确认计划，用同一回执安全重试提醒', async () => {
++    const harness = createHarness(true);
++    const candidate = await harness.service.discoverFromText('复习课程', 'student-1');
++    const planned = await harness.service.approveAndPlan({ candidateId: candidate.id,
++      date: '2026-12-26', timeZone: 'Asia/Shanghai', userId: 'student-1' });
++    const first = await harness.service.commitPlan(planned, 'Asia/Shanghai');
++    expect(first.committed.plan.status).toBe('confirmed');
++    expect(first.reminderRegistrations[0].status).toBe('degraded');
++    expect((await harness.plans.get('student-1', planned.proposal.planId))?.status).toBe('confirmed');
++    const second = await harness.service.commitPlan(planned, 'Asia/Shanghai');
++    expect(second.committed).toEqual(first.committed);
++    expect(second.reminderPayloads).toEqual(first.reminderPayloads);
++    expect(second.reminderRegistrations[0].status).toBe('scheduled');
+     expect(await harness.timeSlots.listByDate('2026-12-26')).toHaveLength(1);
+   });
+   it('聊天识别 → 人工确认 → 排程 → 时间轴 → 通知完成 → 执行记录', async () => {
+diff --git a/src/services/planning/DraftReview.ts b/src/services/planning/DraftReview.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..9b4155b15420c5b55361ec0985a4ff49264e0541
+--- /dev/null
++++ b/src/services/planning/DraftReview.ts
+@@ -0,0 +1,72 @@
++import type { PlannedTaskSlot, PlanningRequest, PlanProposal } from '@/domain/contracts';
++import { DomainError } from '@/domain/errors';
++import { normalizeProblem } from './engine/constraints';
++import { checkPlacements } from './engine/baselineSolver';
++import { createSlotScoringContext } from './engine/CandidateSlotScorer';
++import { buildPriorities } from './engine/TaskPriorityScorer';
++import { scorePlan } from './engine/PlanScorer';
++import { MINUTE } from './engine/timeRanges';
++
++/** 仅接受时间移动：任务 ID、slot ID、内容、位置和关联关系以原草稿为准。 */
++export function selectDraftSlots(original: PlanProposal, chosen: readonly PlannedTaskSlot[]): PlannedTaskSlot[] {
++  if (chosen.length !== original.slots.length || !chosen.length) {
++    throw new DomainError('不能删除或新增草稿任务，请重新排程');
++  }
++  const byId = new Map(original.slots.map((slot) => [slot.slotId, slot]));
++  if (byId.size !== original.slots.length || new Set(chosen.map((slot) => slot.slotId)).size !== chosen.length
++    || new Set(chosen.map((slot) => slot.taskId)).size !== chosen.length) {
++    throw new DomainError('草稿时间段或任务标识重复');
++  }
++  return chosen.map((slot) => {
++    const canonical = byId.get(slot.slotId);
++    if (!canonical || canonical.taskId !== slot.taskId) throw new DomainError('时间段不属于原排程任务');
++    if (!Number.isFinite(slot.startAt) || !Number.isFinite(slot.endAt)
++      || slot.startAt % MINUTE !== 0 || slot.endAt % MINUTE !== 0
++      || slot.endAt - slot.startAt !== canonical.endAt - canonical.startAt) {
++      throw new DomainError('移动时间段必须保留已确认任务的分钟时长');
++    }
++    return { ...structuredClone(canonical), startAt: slot.startAt, endAt: slot.endAt };
++  });
++}
++
++/** 编辑和确认使用同一硬约束验证与三层评分；不移动、删减或自动修正用户选中的时间。 */
++export function reviewDraft(
++  request: PlanningRequest, original: PlanProposal, chosen: readonly PlannedTaskSlot[],
++  alternativeId?: string, preparationMinutes = 5,
++): PlanProposal {
++  if (original.status !== 'draft') throw new DomainError('只能编辑草稿计划');
++  if (original.userId !== request.userId || original.date !== request.date || original.timeZone !== request.timeZone) {
++    throw new DomainError('草稿与排程请求不一致');
++  }
++  if (original.violations.some((issue) => issue.blocking)) throw new DomainError('方案仍有阻断性约束，请重新排程');
++  const slots = selectDraftSlots(original, chosen);
++  const problem = normalizeProblem(request, preparationMinutes);
++  if (problem.violations.some((issue) => issue.blocking)) {
++    throw new DomainError(problem.violations.filter((issue) => issue.blocking).map((issue) => issue.message).join('；'));
++  }
++  if (slots.length !== request.tasks.length) throw new DomainError('部分任务缺失，不能确认计划');
++  for (const slot of slots) {
++    const task = problem.tasks.find((item) => item.input.taskId === slot.taskId);
++    if (!task || slot.startAt < task.interval.startAt || slot.endAt > task.interval.endAt) {
++      throw new DomainError('调整后的时间超出任务允许时段，请重新排程');
++    }
++  }
++  if (!checkPlacements(problem, slots)) {
++    throw new DomainError('调整后的时间与已有日程、休息、出行、任务依赖或恢复间隔冲突');
++  }
++  const evaluated = scorePlan(slots, createSlotScoringContext(request, problem), buildPriorities(problem.tasks, request.meta.producedAt));
++  return {
++    ...structuredClone(original),
++    slots: evaluated.slots,
++    alternatives: original.alternatives.map((alternative) => alternative.id === alternativeId
++      ? { ...structuredClone(alternative), slots: structuredClone(evaluated.slots), score: Math.round(evaluated.score) }
++      : structuredClone(alternative)),
++    recommendedAlternativeId: alternativeId,
++    score: Math.round(evaluated.score),
++    violations: problem.violations,
++    summaryReasons: [
++      '已重新复核所有任务的约束与综合评分',
++      `已安排 ${evaluated.taskCount}/${request.tasks.length} 项任务，综合评分 ${Math.round(evaluated.score)}/100`,
++    ],
++  };
++}
+diff --git a/src/services/planning/PlanCommitService.ts b/src/services/planning/PlanCommitService.ts
+index 89cc8c6966466cb403f9e3eae2f0034b3e2ef7bf..fb611585d380248d39ecc4533803d6cce83efb89 100644
+--- a/src/services/planning/PlanCommitService.ts
++++ b/src/services/planning/PlanCommitService.ts
+@@ -1,101 +1,133 @@
+-import type { TimeSlotRepository } from '@/domain/ports';
+ import type { TimeSlot } from '@/domain/types';
++import type { DraftSelection, PlanCommitReceipt, PlanningRecord, PlanningRepository } from '@/domain/planningPersistence';
+ import {
+-  assertContractValid,
+-  timeSlotAdapter,
+-  validatePlanCommit,
+-  type CommitPlanCommand,
+-  PlanCommittedEvent,
+-  PlanProposal,
+-  ReminderPayload,
++  timeSlotAdapter, validatePlanCommit,
++  type CommitPlanCommand, type PlanProposal, type PlanQuery, type ReminderPayload,
+ } from '@/domain/contracts';
+ import { DomainError } from '@/domain/errors';
+ import type { Clock } from '@/services/clock';
+ import { unixToLocalMinute, localMinuteToUnix } from './timeConversion';
++import { reviewDraft, selectDraftSlots } from './DraftReview';
+ 
+-export interface PlanCommitResult {
+-  event: PlanCommittedEvent;
+-  timeSlots: TimeSlot[];
+-  reminderPayloads: ReminderPayload[];
+-}
++export type PlanCommitResult = PlanCommitReceipt;
+ 
+-/** 把 B 的确认方案适配为旧时间轴模型，并生成给 C 的提醒契约。 */
++/** B 模块初次计划确认；不执行 C 的提醒、不读取 A/D 的真实服务。 */
+ export class PlanCommitService {
+   constructor(
+-    private readonly repository: TimeSlotRepository,
++    private readonly repository: PlanningRepository,
+     private readonly clock: Clock,
+     private readonly newId: (prefix: string) => string,
+   ) {}
+ 
+-  async commit(
+-    proposal: PlanProposal,
+-    command: CommitPlanCommand,
+-  ): Promise<PlanCommitResult> {
+-    if (proposal.status !== 'draft') throw new DomainError('只有草稿方案可以提交');
+-    if (proposal.slots.length === 0) throw new DomainError('方案没有可写入的时间段');
+-    if (proposal.violations.some((violation) => violation.blocking)) {
+-      throw new DomainError('方案仍有阻断性约束，不能写入时间轴');
++  async getPlan(query: PlanQuery): Promise<PlanProposal> {
++    if (query.meta.contractVersion !== '1.1.0') throw new DomainError('不支持的契约版本');
++    const record = await this.repository.get(query.userId, query.planId);
++    if (!record) throw new DomainError('找不到当前用户的计划');
++    return record.confirmation?.receipt.event.plan ?? record.proposal;
++  }
++
++  async listConfirmedPlans(userId: string, date: string): Promise<PlanProposal[]> {
++    const records = await this.repository.listConfirmedByDate(userId, date);
++    return records.flatMap((record) => record.confirmation ? [record.confirmation.receipt.event] : [])
++      .sort((a, b) => b.meta.producedAt - a.meta.producedAt || a.plan.planId.localeCompare(b.plan.planId))
++      .map((event) => event.plan);
++  }
++
++  /** 跨模块命令不需要自行构造整份草稿；选择原始推荐或指定的已存备选。 */
++  async commitStored(command: CommitPlanCommand): Promise<PlanCommitResult> {
++    const record = await this.repository.get(command.userId, command.planId);
++    if (!record) throw new DomainError('找不到当前用户的排程草稿');
++    return this.commit(record.proposal, command);
++  }
++
++  async commit(proposal: PlanProposal, command: CommitPlanCommand): Promise<PlanCommitResult> {
++    if (command.meta.contractVersion !== '1.1.0' || typeof command.meta.idempotencyKey !== 'string' || !command.meta.idempotencyKey.trim()) {
++      throw new DomainError('确认命令版本或幂等键无效');
+     }
+-    assertContractValid(validatePlanCommit(command, proposal));
++    if (proposal.status !== 'draft') throw new DomainError('只有草稿方案可以提交');
++    // 提前复制 UI 数据，事务处理期间不允许外部修改选择。
++    const submitted = structuredClone(proposal);
++    const input = structuredClone(command);
++    return this.repository.commit(input,
++      (record) => this.select(record, submitted, input),
++      (record, selection, existing) => this.prepare(record, selection, existing, input),
++    );
++  }
+ 
+-    const existing = await this.repository.listByDate(proposal.date);
+-    const dayStart = localMinuteToUnix(proposal.date, 0, proposal.timeZone);
+-    const dayEnd = dayStart + 86_400_000;
+-    const occupied = existing.filter((slot) => !slot.deletedAt).map((slot) => ({
+-      startAt: localMinuteToUnix(slot.date, slot.startMin, slot.timeZone ?? proposal.timeZone),
+-      endAt: localMinuteToUnix(slot.date, slot.endMin > slot.startMin ? slot.endMin : slot.startMin + 30, slot.timeZone ?? proposal.timeZone),
+-    }));
+-    for (const slot of proposal.slots) {
+-      if (!Number.isFinite(slot.startAt) || !Number.isFinite(slot.endAt) || slot.startAt < dayStart || slot.endAt > dayEnd || slot.endAt <= slot.startAt) {
+-        throw new DomainError('时间段无效或跨出当前日期，请重新调整');
+-      }
+-      if (occupied.some((range) => slot.startAt < range.endAt && slot.endAt > range.startAt)) {
+-        throw new DomainError('方案与现有日程或其他事项冲突，请重新排程');
+-      }
+-      occupied.push({ startAt: slot.startAt, endAt: slot.endAt });
++  private select(record: PlanningRecord, submitted: PlanProposal, command: CommitPlanCommand): DraftSelection {
++    const original = record.proposal;
++    const issues = validatePlanCommit(command, original);
++    if (issues.length) throw new DomainError(issues.map((issue) => issue.message).join('；'));
++    if (submitted.planId !== original.planId || submitted.proposalId !== original.proposalId
++      || submitted.revision !== original.revision || submitted.userId !== original.userId
++      || submitted.date !== original.date || submitted.timeZone !== original.timeZone) {
++      throw new DomainError('提交的草稿与已保存方案不一致或版本过期');
+     }
+-    const maxOrder = existing.reduce((max, slot) => Math.max(max, slot.order), 0);
++    if (new Set(record.request.tasks.map((task) => task.candidateId)).size !== record.request.tasks.length) {
++      throw new DomainError('草稿包含重复候选任务，不能确认');
++    }
++    // alternativeId 是用户明确选择的原始备选。手动调整时须清空 alternativeId。
++    // 永远不信任客户端传来的评分、标题、约束或替换后的 alternatives。
++    const alternative = command.alternativeId === undefined ? undefined
++      : original.alternatives.find((item) => item.id === command.alternativeId);
++    if (command.alternativeId !== undefined && !alternative) throw new DomainError('找不到指定备选方案');
++    const slots = selectDraftSlots(original, alternative?.slots ?? submitted.slots);
++    const fingerprint = JSON.stringify([
++      command.planId, command.proposalId, command.expectedPlanRevision, command.alternativeId ?? null,
++      [...slots].sort((a, b) => a.taskId.localeCompare(b.taskId))
++        .map((slot) => [slot.slotId, slot.taskId, slot.startAt, slot.endAt]),
++    ]);
++    return { fingerprint, slots, alternativeId: alternative?.id };
++  }
++
++  private prepare(record: PlanningRecord, selection: DraftSelection, existing: TimeSlot[],
++    command: CommitPlanCommand): PlanCommitResult {
+     const now = this.clock.now();
+-    const timeSlots: TimeSlot[] = proposal.slots.map((slot, index) => timeSlotAdapter({
+-      plan: proposal,
+-      slot,
+-      order: maxOrder + (index + 1) * 1000,
+-      now,
+-      toLocalMinute: unixToLocalMinute,
++    const { request, proposal } = record;
++    if (request.contextSnapshot.expiresAt <= now || request.personalContext.validUntil <= now) {
++      throw new DomainError('排程上下文已过期，请刷新后重新排程');
++    }
++    if (selection.slots.some((slot) => slot.startAt < now)) throw new DomainError('任务开始时间已过去，请重新排程');
++    // 原始草稿的约束仍须满足，不允许提交时放宽。
++    reviewDraft(request, proposal, selection.slots, selection.alternativeId);
++    // 再按事务内最新时间轴及实际确认时间复核。确认不新增 5 分钟准备时间，
++    // 但不得写入已过去的任务；重新计算健康有效性和评分。
++    const active = existing.filter((slot) => slot.deletedAt == null);
++    const current = {
++      ...request,
++      meta: { ...request.meta, producedAt: now },
++      existingSlots: active.map((slot) => ({
++        id: slot.id, taskId: slot.taskId, planId: slot.planId, revision: slot.sourcePlanRevision,
++        date: slot.date,
++        startAt: localMinuteToUnix(slot.date, slot.startMin, slot.timeZone ?? proposal.timeZone),
++        endAt: localMinuteToUnix(slot.date, slot.endMin > slot.startMin ? slot.endMin : slot.startMin + 30,
++          slot.timeZone ?? proposal.timeZone),
++        movable: false,
++      })),
++    };
++    const reviewed = reviewDraft(current, proposal, selection.slots, selection.alternativeId, 0);
++    const confirmedPlan = { ...reviewed, status: 'confirmed' as const };
++    const maxOrder = active.reduce((max, slot) => Math.max(max, slot.order), 0);
++    const timeSlots = reviewed.slots.map((slot, index) => timeSlotAdapter({
++      plan: confirmedPlan, slot, order: maxOrder + (index + 1) * 1000, now, toLocalMinute: unixToLocalMinute,
+     }));
+-    await this.repository.upsertMany(timeSlots);
+-
+-    const reminderPayloads: ReminderPayload[] = proposal.slots.map((slot) => ({
+-      reminderId: this.newId('reminder'),
+-      userId: proposal.userId,
+-      planId: proposal.planId,
+-      slotId: slot.slotId,
+-      taskId: slot.taskId,
+-      planRevision: proposal.revision,
+-      title: slot.content,
++    const reminderPayloads: ReminderPayload[] = reviewed.slots.map((slot) => ({
++      reminderId: this.newId('reminder'), userId: reviewed.userId,
++      planId: reviewed.planId, slotId: slot.slotId, taskId: slot.taskId,
++      planRevision: reviewed.revision, title: slot.content,
+       body: '计划即将开始，可直接完成、延后或请求重排。',
+-      triggerAt: Math.max(now, slot.startAt - 10 * 60_000),
+-      urgency: 'near',
++      triggerAt: Math.max(now, slot.startAt - 10 * 60_000), urgency: 'near',
+       actions: ['complete', 'snooze_15m', 'replan'],
+     }));
+-    const confirmedPlan = { ...proposal, status: 'confirmed' as const };
+     return {
+-      timeSlots,
+-      reminderPayloads,
++      timeSlots, reminderPayloads,
+       event: {
+         meta: {
+-          eventId: this.newId('event'),
+-          eventType: 'plan.committed',
+-          contractVersion: '1.1.0',
+-          correlationId: command.meta.correlationId,
+-          producedAt: now,
+-          producer: 'B',
+-          aggregateId: proposal.planId,
+-          aggregateRevision: proposal.revision,
+-          occurredAt: now,
++          eventId: this.newId('event'), eventType: 'plan.committed', contractVersion: '1.1.0',
++          correlationId: command.meta.correlationId, producedAt: now, producer: 'B',
++          aggregateId: reviewed.planId, aggregateRevision: reviewed.revision, occurredAt: now,
+         },
+-        userId: proposal.userId,
+-        plan: confirmedPlan,
++        userId: reviewed.userId, plan: confirmedPlan,
+       },
+     };
+   }
+diff --git a/src/services/planning/PlanningService.ts b/src/services/planning/PlanningService.ts
+index 59a77c4eb115ab136827da2f5d816d94e1425da9..a78976632d0178a34c8bd54f197e2fc4f7d1b55b 100644
+--- a/src/services/planning/PlanningService.ts
++++ b/src/services/planning/PlanningService.ts
+@@ -10,6 +10,7 @@ import {
+   validateTaskCandidate,
+ } from '@/domain/contracts';
+ import { DomainError } from '@/domain/errors';
++import type { PlanningRepository } from '@/domain/planningPersistence';
+ 
+ /** B 模块的算法插槽。真实约束求解器与固定测试求解器都实现同一接口。 */
+ export interface PlanningEngine {
+@@ -19,7 +20,7 @@ export interface PlanningEngine {
+ 
+ /** B 模块统一入口，先执行跨模块契约守卫，再调用可替换的排程内核。 */
+ export class PlanningService {
+-  constructor(private readonly engine: PlanningEngine) {}
++  constructor(private readonly engine: PlanningEngine, private readonly repository?: PlanningRepository) {}
+ 
+   async propose(request: PlanningRequest): Promise<PlanProposal> {
+     if (request.tasks.some((task) => task.candidate.reviewStatus !== 'confirmed')) {
+@@ -37,7 +38,32 @@ export class PlanningService {
+     if (request.contextSnapshot.expiresAt <= request.meta.producedAt) {
+       throw new DomainError('环境快照已过期，请刷新后再排程');
+     }
+-    return this.engine.propose(request);
++    const snapshot = structuredClone(request);
++    if (this.repository) {
++      for (const task of snapshot.tasks) {
++        if (task.candidateId !== task.candidate.id || task.candidateRevision !== task.candidate.revision) {
++          throw new DomainError('任务候选标识或版本与确认快照不一致');
++        }
++      }
++    }
++    const proposal = await this.engine.propose(snapshot);
++    if (this.repository) {
++      // 保存 B 实际需要的确认快照，不复制 A 的原始证据摘要。
++      for (const task of snapshot.tasks) {
++        delete task.evidenceSummary;
++        // 运行时 DTO 可能携带额外 evidence 字段（例如测试 fixture）。
++        delete (task.candidate as { evidence?: unknown }).evidence;
++      }
++      if (proposal.userId !== snapshot.userId || proposal.date !== snapshot.date
++        || proposal.timeZone !== snapshot.timeZone || proposal.status !== 'draft') {
++        throw new DomainError('排程内核返回的草稿与请求不一致');
++      }
++      await this.repository.addDraft({
++        id: proposal.planId, userId: snapshot.userId, date: snapshot.date,
++        status: 'draft', request: snapshot, proposal: structuredClone(proposal),
++      });
++    }
++    return proposal;
+   }
+ 
+   replan(request: ReplanRequest): Promise<ReplanProposal> {
+diff --git a/src/services/planning/__tests__/PlanCommitService.test.ts b/src/services/planning/__tests__/PlanCommitService.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..c7ecac8d1e1dfded2df9e207da4935ea6e27777d
+--- /dev/null
++++ b/src/services/planning/__tests__/PlanCommitService.test.ts
+@@ -0,0 +1,267 @@
++import 'fake-indexeddb/auto';
++import { afterEach, describe, expect, it, vi } from 'vitest';
++import type { CommitPlanCommand, PlanProposal, PlanningRequest, PlanningTaskInput } from '@/domain/contracts';
++import { confirmedTaskCandidateFixture, contextSnapshotFixture, personalContextFixture } from '@/domain/contracts/__fixtures__';
++import type { TimeSlot } from '@/domain/types';
++import { AppDatabase } from '@/repositories/db/DexieDatabase';
++import { IndexedDbPlanningRepository } from '@/repositories/IndexedDbPlanningRepository';
++import { MvpPlanningEngine } from '../MvpPlanningEngine';
++import { PlanningService } from '../PlanningService';
++import { PlanCommitService } from '../PlanCommitService';
++import { reviewDraft } from '../DraftReview';
++import { localMinuteToUnix } from '../timeConversion';
++
++const date = '2027-01-15';
++const timeZone = 'Asia/Shanghai';
++const at = (minute: number) => localMinuteToUnix(date, minute, timeZone);
++const databases: AppDatabase[] = [];
++let count = 0;
++afterEach(async () => {
++  await Promise.all(databases.splice(0).map(async (db) => { db.close(); await db.delete(); }));
++});
++
++function task(id: string, duration = 30, earliest = 540, latest = 690): PlanningTaskInput {
++  const candidate = {
++    ...structuredClone(confirmedTaskCandidateFixture), id: `candidate-${id}`, title: id, expectedDurationMin: duration,
++    timeWindow: { earliestStart: at(earliest), latestEnd: at(latest) }, conditions: {}, resources: [], dependencies: [],
++  };
++  return { taskId: id, candidateId: candidate.id, candidateRevision: candidate.revision, candidate,
++    evidenceSummary: [{ excerpt: '不应写入B草稿的原始摘要', confidence: 1 }] };
++}
++function makeRequest(tasks: PlanningTaskInput[]): PlanningRequest {
++  return {
++    meta: { contractVersion: '1.1.0', requestId: 'req', correlationId: 'flow', producedAt: at(420), producer: 'B' },
++    userId: 'user-demo', date, timeZone, tasks, existingSlots: [], confirmedTravel: [],
++    contextSnapshot: { ...structuredClone(contextSnapshotFixture), capturedAt: at(420), expiresAt: at(1439) },
++    personalContext: { ...structuredClone(personalContextFixture), validUntil: at(1439),
++      currentHealth: undefined, preferredFocusWindows: [{ startMin: 540, endMin: 690 }],
++      protectedRestWindows: [{ startMin: 720, endMin: 780 }] },
++  };
++}
++function harness() {
++  const db = new AppDatabase(`b-plan-commit-${count++}`);
++  databases.push(db);
++  const repo = new IndexedDbPlanningRepository(db);
++  let now = at(420);
++  let nextId = 0;
++  const newId = (prefix: string) => `${prefix}-${++nextId}`;
++  const clock = { now: () => now };
++  const planning = new PlanningService(new MvpPlanningEngine({ newId, now: clock.now }), repo);
++  const service = new PlanCommitService(repo, clock, newId);
++  return { db, repo, service, planning, clock, setNow: (value: number) => { now = value; } };
++}
++function command(proposal: PlanProposal, alternativeId = proposal.recommendedAlternativeId): CommitPlanCommand {
++  return {
++    meta: { contractVersion: '1.1.0', requestId: 'commit-request', correlationId: 'flow', producer: 'B',
++      producedAt: at(420), idempotencyKey: `confirm-${proposal.planId}` },
++    planId: proposal.planId, proposalId: proposal.proposalId, userId: proposal.userId,
++    expectedPlanRevision: proposal.revision, alternativeId,
++  };
++}
++function existing(id: string, startMin: number, endMin: number, override: Partial<TimeSlot> = {}): TimeSlot {
++  return { id, date, startMin, endMin, actualStartMin: null, actualEndMin: null, content: '已有课程',
++    sectionId: 'study', done: false, order: 1000, createdAt: at(400), updatedAt: at(400), deletedAt: null, ...override };
++}
++
++describe('B 草稿确认与持久化', () => {
++  it('草稿不占用时间轴，保存不可变的任务快照，省略 A 原始证据', async () => {
++    const h = harness();
++    const request = makeRequest([task('a')]);
++    const proposal = await h.planning.propose(request);
++    request.tasks[0].candidate.title = '被修改';
++    proposal.slots[0].content = '客户端修改';
++    const record = await h.repo.get(proposal.userId, proposal.planId);
++    expect(record?.status).toBe('draft');
++    expect(record?.request.tasks[0].candidate.title).toBe('a');
++    expect(record?.request.tasks[0]).not.toHaveProperty('evidenceSummary');
++    expect(record?.request.tasks[0].candidate).not.toHaveProperty('evidence');
++    expect(record?.proposal.slots[0].content).toBe('a');
++    expect(await h.db.timeSlots.count()).toBe(0);
++  });
++  it('指定备选使用持久化权威时间、任务身份及重新计算后的分数', async () => {
++    const h = harness();
++    const proposal = await h.planning.propose(makeRequest([task('a')]));
++    const selected = proposal.alternatives[1];
++    expect(selected).toBeDefined();
++    const edited = structuredClone(proposal);
++    edited.score = 999;
++    edited.alternatives[1].slots[0].startAt = at(0);
++    edited.alternatives[1].slots[0].content = '客户端伪造';
++    const result = await h.service.commit(edited, command(proposal, selected.id));
++    expect(result.event.plan.status).toBe('confirmed');
++    expect(result.event.plan.recommendedAlternativeId).toBe(selected.id);
++    expect(result.event.plan.slots[0]).toMatchObject({ startAt: selected.slots[0].startAt, content: 'a' });
++    expect(result.event.plan.score).toBeLessThanOrEqual(100);
++    expect(result.event.plan.score).toBe(result.event.plan.alternatives.find((a) => a.id === selected.id)?.score);
++    expect(result.timeSlots[0]).toMatchObject({ planId: proposal.planId, taskId: 'a', sourcePlanRevision: 1, userId: proposal.userId });
++    expect(result.reminderPayloads[0]).toMatchObject({ planId: proposal.planId, planRevision: 1, slotId: result.timeSlots[0].id });
++    expect(await h.db.timeSlots.count()).toBe(1);
++    expect(await h.service.getPlan({ meta: command(proposal).meta, planId: proposal.planId, userId: proposal.userId }))
++      .toEqual(result.event.plan);
++  });
++  it('手动编辑立即重算评分，清空备选标识并提交真实选中的时间', async () => {
++    const h = harness();
++    const request = makeRequest([task('a', 30, 540, 850)]);
++    request.tasks[0].candidate.timeWindow.preferredStart = at(540);
++    const proposal = await h.planning.propose(request);
++    const edited = reviewDraft(request, proposal, [{ ...proposal.slots[0], startAt: at(800), endAt: at(830) }]);
++    expect(edited.recommendedAlternativeId).toBeUndefined();
++    expect(edited.score).toBeLessThan(proposal.score);
++    const result = await h.service.commit(edited, command(edited));
++    expect(result.event.plan.slots[0].startAt).toBe(at(800));
++    expect(result.timeSlots[0].startMin).toBe(800);
++    expect(result.event.plan.score).toBe(edited.score);
++  });
++  it('移动不能改变任务时长、ID 或删掉任务；越过休息/截止边界也不允许', async () => {
++    const h = harness();
++    const request = makeRequest([task('a', 30, 540, 850)]);
++    const proposal = await h.planning.propose(request);
++    const slot = proposal.slots[0];
++    expect(() => reviewDraft(request, proposal, [])).toThrow('不能删除');
++    expect(() => reviewDraft(request, proposal, [{ ...slot, taskId: 'other' }])).toThrow('不属于');
++    expect(() => reviewDraft(request, proposal, [{ ...slot, endAt: slot.endAt + 60_000 }])).toThrow('时长');
++    expect(() => reviewDraft(request, proposal, [{ ...slot, startAt: at(730), endAt: at(760) }])).toThrow('冲突');
++    expect(() => reviewDraft(request, proposal, [{ ...slot, startAt: at(840), endAt: at(870) }])).toThrow('允许时段');
++    const bad = { ...proposal, recommendedAlternativeId: undefined, slots: [{ ...slot, startAt: at(730), endAt: at(760) }] };
++    await expect(h.service.commit(bad, command(bad))).rejects.toThrow('冲突');
++    expect(await h.db.timeSlots.count()).toBe(0);
++  });
++  it('手动移位重新检查前置依赖与恢复间隔，而非仅检查时间重叠', async () => {
++    const h = harness();
++    const a = task('a', 30, 540, 690);
++    const b = task('b', 30, 540, 690);
++    b.candidate.dependencies = [{ targetId: a.candidateId, relation: 'finish_before_start', minimumGapMin: 10 }];
++    const request = makeRequest([a,b]);
++    request.personalContext.currentHealth = { level: 'low', fatigueRisk: 'high', confidence: 1,
++      sampledAt: at(400), expiresAt: at(1439), explanation: [] };
++    const proposal = await h.planning.propose(request);
++    const slots = proposal.slots.map((slot) => slot.taskId === 'a'
++      ? { ...slot, startAt: at(540), endAt: at(570) } : { ...slot, startAt: at(580), endAt: at(610) });
++    expect(() => reviewDraft(request, proposal, slots)).toThrow('恢复间隔冲突');
++    const reverse = slots.map((slot) => slot.taskId === 'a'
++      ? { ...slot, startAt: at(600), endAt: at(630) } : { ...slot, startAt: at(540), endAt: at(570) });
++    expect(() => reviewDraft(request, proposal, reverse)).toThrow('依赖');
++  });
++  it('同一幂等键和相同选择并发确认只保存一个事件和同一提醒回执', async () => {
++    const h = harness();
++    const proposal = await h.planning.propose(makeRequest([task('a')]));
++    const cmd = command(proposal);
++    const [one, two] = await Promise.all([h.service.commit(proposal, cmd), h.service.commit(proposal, cmd)]);
++    expect(two).toEqual(one);
++    expect(await h.db.timeSlots.count()).toBe(1);
++    expect(await h.db.planningRecords.count()).toBe(1);
++    // 过期之后重放也返回原结果，不重新生成提醒 ID 或覆盖已经保存的时间段。
++    h.setNow(at(1440));
++    const replay = await h.service.commit(proposal, { ...cmd, meta: { ...cmd.meta, requestId: 'retry' } });
++    expect(replay).toEqual(one);
++  });
++  it('关闭并重新打开数据库，仍可取得正式计划和原幂等回执', async () => {
++    const h = harness();
++    const proposal = await h.planning.propose(makeRequest([task('a')]));
++    const cmd = command(proposal);
++    const saved = await h.service.commit(proposal, cmd);
++    h.db.close();
++    const reopened = new AppDatabase(h.db.name);
++    try {
++      const repo = new IndexedDbPlanningRepository(reopened);
++      const service = new PlanCommitService(repo, h.clock, () => { throw new Error('重放不应分配ID'); });
++      expect(await service.getPlan({ meta: cmd.meta, planId: proposal.planId, userId: proposal.userId })).toEqual(saved.event.plan);
++      expect(await service.commitStored(cmd)).toEqual(saved);
++      expect(await service.listConfirmedPlans(proposal.userId, proposal.date)).toEqual([saved.event.plan]);
++      expect(await service.listConfirmedPlans('other', proposal.date)).toEqual([]);
++      expect((await repo.get(proposal.userId, proposal.planId))?.request.tasks[0].candidateRevision).toBe(1);
++    } finally { reopened.close(); }
++  });
++  it('同键不同选择或换键重复确认被拒绝，不修改已经保存的结果', async () => {
++    const h = harness();
++    const proposal = await h.planning.propose(makeRequest([task('a')]));
++    const cmd = command(proposal);
++    await h.service.commit(proposal, cmd);
++    await expect(h.service.commit(proposal, { ...cmd, alternativeId: proposal.alternatives[1].id })).rejects.toThrow('冲突');
++    await expect(h.service.commit(proposal, { ...cmd, meta: { ...cmd.meta, idempotencyKey: 'new-key' } })).rejects.toThrow('冲突');
++    expect(await h.db.timeSlots.count()).toBe(1);
++  });
++  it('两个并发草稿占用同一时间，只有一个计划能够提交', async () => {
++    const h = harness();
++    const [a,b] = await Promise.all([
++      h.planning.propose(makeRequest([task('a', 30, 540, 570)])),
++      h.planning.propose(makeRequest([task('b', 30, 540, 570)])),
++    ]);
++    const results = await Promise.allSettled([h.service.commit(a, command(a)), h.service.commit(b, command(b))]);
++    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
++    expect(results.filter((r) => r.status === 'rejected')).toHaveLength(1);
++    expect(await h.db.timeSlots.count()).toBe(1);
++    expect((await h.db.planningRecords.toArray()).filter((r) => r.status === 'confirmed')).toHaveLength(1);
++  });
++  it('候选重复生成不同计划或跨计划复用幂等键，均不能新增时间段', async () => {
++    const h = harness();
++    const a = await h.planning.propose(makeRequest([task('a', 30, 540, 570)]));
++    const b = await h.planning.propose(makeRequest([task('a', 30, 600, 630)]));
++    const c = await h.planning.propose(makeRequest([task('c', 30, 600, 630)]));
++    await h.service.commit(a, command(a));
++    await expect(h.service.commit(b, command(b))).rejects.toThrow('已经存在');
++    await expect(h.service.commit(c, { ...command(c), meta: command(a).meta })).rejects.toThrow('幂等键');
++    expect(await h.db.timeSlots.count()).toBe(1);
++  });
++  it('跨用户、草稿版本/方案ID错误及未知备选均拒绝', async () => {
++    const h = harness();
++    const proposal = await h.planning.propose(makeRequest([task('a')]));
++    const cmd = command(proposal);
++    await expect(h.service.commit(proposal, { ...cmd, userId: 'other' })).rejects.toThrow('找不到');
++    await expect(h.service.getPlan({ meta: cmd.meta, planId: proposal.planId, userId: 'other' })).rejects.toThrow('找不到');
++    await expect(h.service.commit(proposal, { ...cmd, expectedPlanRevision: 2 })).rejects.toThrow('版本');
++    await expect(h.service.commit(proposal, { ...cmd, proposalId: 'fake' })).rejects.toThrow('方案');
++    await expect(h.service.commit(proposal, { ...cmd, alternativeId: 'fake' })).rejects.toThrow('备选');
++    expect(await h.db.timeSlots.count()).toBe(0);
++  });
++  it('已过期上下文、已过去的时间及生成后新增的日程会阻断正式提交', async () => {
++    const h = harness();
++    const request = makeRequest([task('a', 30, 540, 570)]);
++    request.contextSnapshot.expiresAt = at(480);
++    const a = await h.planning.propose(request);
++    h.setNow(at(480));
++    await expect(h.service.commit(a, command(a))).rejects.toThrow('已过期');
++    h.setNow(at(541));
++    const b = await h.planning.propose(makeRequest([task('b', 30, 540, 570)]));
++    await expect(h.service.commit(b, command(b))).rejects.toThrow('已过去');
++    h.setNow(at(420));
++    const c = await h.planning.propose(makeRequest([task('c', 30, 540, 570)]));
++    await h.db.timeSlots.add(existing('fixed', 540, 570));
++    await expect(h.service.commit(c, command(c))).rejects.toThrow('冲突');
++    expect(await h.db.timeSlots.count()).toBe(1);
++    expect((await h.repo.get(c.userId, c.planId))?.status).toBe('draft');
++  });
++  it('阻断草稿不能靠篡改客户端 violations 变成正式计划', async () => {
++    const h = harness();
++    const a = task('a');
++    a.candidate.conditions.needsNetwork = true;
++    const request = makeRequest([a]);
++    request.contextSnapshot.networkAvailable = false;
++    const proposal = await h.planning.propose(request);
++    await expect(h.service.commit({ ...proposal, violations: [] }, command(proposal))).rejects.toThrow('阻断性');
++    expect(await h.db.timeSlots.count()).toBe(0);
++  });
++  it('时间段 ID 与不同日期的记录冲突时整批事务回滚，原记录不覆盖', async () => {
++    const h = harness();
++    const proposal = await h.planning.propose(makeRequest([task('a'), task('b')]));
++    const id = proposal.slots[1].slotId;
++    await h.db.timeSlots.add(existing(id, 500, 530, { date: '2027-01-14' }));
++    await expect(h.service.commit(proposal, command(proposal))).rejects.toThrow('回滚');
++    expect(await h.db.timeSlots.count()).toBe(1);
++    expect((await h.db.timeSlots.get(id))?.date).toBe('2027-01-14');
++    expect((await h.repo.get(proposal.userId, proposal.planId))?.status).toBe('draft');
++  });
++  it('时间轴成功写入后若计划记录写入失败，仍然全部回滚，可安全重试', async () => {
++    const h = harness();
++    const proposal = await h.planning.propose(makeRequest([task('a'), task('b')]));
++    const spy = vi.spyOn(h.db.planningRecords, 'put').mockRejectedValueOnce(new Error('模拟写入失败'));
++    try {
++      await expect(h.service.commit(proposal, command(proposal))).rejects.toThrow('回滚');
++      expect(await h.db.timeSlots.count()).toBe(0);
++      expect((await h.repo.get(proposal.userId, proposal.planId))?.status).toBe('draft');
++    } finally { spy.mockRestore(); }
++    const result = await h.service.commit(proposal, command(proposal));
++    expect(result.timeSlots).toHaveLength(2);
++    expect(await h.db.timeSlots.count()).toBe(2);
++  });
++});
+diff --git a/src/services/planning/engine/constraints.ts b/src/services/planning/engine/constraints.ts
+index b81d73f7a9e3217054918aef392ed4f541a5d7e9..12f075a4db14422b1a83cb82bcababf4527543d5 100644
+--- a/src/services/planning/engine/constraints.ts
++++ b/src/services/planning/engine/constraints.ts
+@@ -92,7 +92,7 @@ function checkConditions(request: PlanningRequest, input: PlanningTaskInput): Co
+ }
+ 
+ /** 仅消费已有契约 DTO，不调用 A/C/D 服务，不修改请求。 */
+-export function normalizeProblem(request: PlanningRequest): PlanningProblem {
++export function normalizeProblem(request: PlanningRequest, preparationMinutes = 5): PlanningProblem {
+   // 当前 TimeSlot 适配器采用 0–1439 分钟，且只实现上海/UTC 时区。
+   // 不默默将其他时区当作 UTC；完整 IANA 时区支持留给独立适配升级。
+   if (!['Asia/Shanghai', 'UTC', 'Etc/UTC'].includes(request.timeZone)) {
+@@ -106,7 +106,7 @@ export function normalizeProblem(request: PlanningRequest): PlanningProblem {
+     throw new DomainError('排程日期或请求时间无效');
+   }
+   const notBefore = Math.max(dayStart, request.meta.producedAt >= dayStart
+-    ? request.meta.producedAt + 5 * MINUTE : dayStart);
++    ? request.meta.producedAt + preparationMinutes * MINUTE : dayStart);
+   const fixedBusy = localWindows(request, request.personalContext.protectedRestWindows);
+   const focus = localWindows(request, request.personalContext.preferredFocusWindows);
+   const existingByTask = new Map<string, TimeRange>();
+diff --git a/src/services/planning/index.ts b/src/services/planning/index.ts
+index 139d069e5d63f50a0be029d9e6775600476a400c..d43b19bca3988ecd963f88d4524db64dee8aff71 100644
+--- a/src/services/planning/index.ts
++++ b/src/services/planning/index.ts
+@@ -2,3 +2,5 @@ export * from './PlanningService';
+ export * from './MvpPlanningEngine';
+ export * from './PlanCommitService';
+ export * from './timeConversion';
++
++export * from './DraftReview';
+diff --git a/src/store/bootstrap.ts b/src/store/bootstrap.ts
+index cdf5ad7152e571a57e536cb63a8dcf58ad2ab37e..d0008b5e7f9eb2a123e79414341c392a51d56c87 100644
+--- a/src/store/bootstrap.ts
++++ b/src/store/bootstrap.ts
+@@ -1,6 +1,7 @@
+ import type { Repositories } from '@/domain/ports';
+ import { toAppError } from '@/domain/errors';
+ import { createRepositories, db } from '@/repositories';
++import { IndexedDbPlanningRepository } from '@/repositories/IndexedDbPlanningRepository';
+ import { IndexedDbWidgetRepository } from '@/repositories/IndexedDbWidgetRepository';
+ import { systemClock, type Clock } from '@/services/clock';
+ import { AuthService } from '@/services/authService';
+@@ -65,8 +66,9 @@ const contractMetaFactories = {
+ const createContractMeta = (producer: keyof typeof contractMetaFactories, correlationId?: string) =>
+   contractMetaFactories[producer](correlationId);
+ const intakeService = new IntakeService(repos.taskCandidates, clock);
+-const planningService = new PlanningService(new MvpPlanningEngine({ newId, now: () => clock.now() }));
+-const planCommitService = new PlanCommitService(repos.timeSlots, clock, newId);
++const planningRepository = new IndexedDbPlanningRepository(db);
++const planningService = new PlanningService(new MvpPlanningEngine({ newId, now: () => clock.now() }), planningRepository);
++export const planCommitService = new PlanCommitService(planningRepository, clock, newId);
+ export const reminderExecutor = new DelegatingReminderExecutor(new MemoryReminderExecutor());
+ export const travelPlanner = new MockTravelPlanner();
+ export const travelNegotiationService = new TravelNegotiationService(travelPlanner);
+diff --git a/src/store/usePlanningStore.ts b/src/store/usePlanningStore.ts
+index e71845744180515685d123a4bab72a49087339ee..e9d48da8a8c6c97135d217c082fbf3a2c7ced4c6 100644
+--- a/src/store/usePlanningStore.ts
++++ b/src/store/usePlanningStore.ts
+@@ -1,9 +1,9 @@
+ import { create } from 'zustand';
+-import type { ConfirmedTaskCandidate, PlanAlternative, PlanProposal, ReplanProposal } from '@/domain/contracts';
++import type { ConfirmedTaskCandidate, PlanAlternative, PlanProposal, PlanningRequest, ReplanProposal } from '@/domain/contracts';
+ import type { CommittedLoopResult } from '@/services/demo';
+-import { localMinuteToUnix } from '@/services/planning';
++import { localMinuteToUnix, reviewDraft } from '@/services/planning';
+ import { planProposalFixture } from '@/domain/contracts/__fixtures__';
+-import { shortestLoopService } from './bootstrap';
++import { planCommitService, shortestLoopService } from './bootstrap';
+ import { useTimeSlotStore } from './useTimeSlotStore';
+ import { usePersonalizationStore } from './usePersonalizationStore';
+ 
+@@ -12,21 +12,23 @@ interface PlanningState {
+   replanProposal: ReplanProposal | null;
+   plannedCandidate: ConfirmedTaskCandidate | null;
+   plannedTaskId: string | null;
++  planningRequest: PlanningRequest | null;
+   lastCommit: CommittedLoopResult | null;
+   loading: boolean;
+   error: string | null;
+   setProposal: (proposal: PlanProposal | null) => void;
+   setReplanProposal: (proposal: ReplanProposal | null) => void;
+   loadFixture: () => void;
++  loadSavedOrFixture: (date: string, userId?: string) => Promise<void>;
+   generateFromCandidate: (
+     candidate: ConfirmedTaskCandidate,
+     date: string,
+     timeZone?: string,
+   ) => Promise<PlanProposal>;
+-  updateDraftSlotTime: (slotId: string, startMin: number, endMin: number) => void;
+-  selectAlternative: (alternativeId: string) => void;
++  updateDraftSlotTime: (slotId: string, startMin: number, endMin: number) => boolean;
++  selectAlternative: (alternativeId: string) => boolean;
+   createReplanPreview: (reason: string) => ReplanProposal | null;
+-  applyReplanAlternative: (alternativeId: string) => void;
++  applyReplanAlternative: (alternativeId: string) => boolean;
+   commitDraft: () => Promise<CommittedLoopResult>;
+   clearError: () => void;
+ }
+@@ -40,24 +42,42 @@ export const usePlanningStore = create<PlanningState>((set, get) => ({
+   replanProposal: null,
+   plannedCandidate: null,
+   plannedTaskId: null,
++  planningRequest: null,
+   lastCommit: null,
+   loading: false,
+   error: null,
+ 
+-  setProposal: (proposal) => set({ proposal, error: null }),
++  setProposal: (proposal) => set({ proposal, replanProposal: null, error: null, planningRequest: null, plannedCandidate: null, plannedTaskId: null, lastCommit: null }),
+   setReplanProposal: (replanProposal) => set({ replanProposal }),
+ 
+   loadFixture: () => set({
+     proposal: structuredClone(planProposalFixture),
++    replanProposal: null,
+     plannedCandidate: null,
+     plannedTaskId: null,
++    planningRequest: null,
+     lastCommit: null,
+     loading: false,
+     error: null,
+   }),
+ 
++  async loadSavedOrFixture(date, userId = 'demo-user') {
++    if (get().proposal || get().loading) return;
++    set({ loading: true, error: null });
++    try {
++      const plans = await planCommitService.listConfirmedPlans(userId, date);
++      if (plans.length) {
++        set({ proposal: plans[0], loading: false, error: null });
++      } else get().loadFixture();
++    } catch (error) {
++      get().loadFixture();
++      set({ error: errorMessage(error) });
++    }
++  },
++
+   async generateFromCandidate(candidate, date, timeZone = 'Asia/Shanghai') {
+-    set({ loading: true, error: null, plannedCandidate: candidate, plannedTaskId: null, lastCommit: null });
++    if (get().loading) throw new Error('正在处理计划，请稍候');
++    set({ loading: true, error: null });
+     try {
+       await usePersonalizationStore.getState().loadFixture();
+       const planned = await shortestLoopService.planConfirmedCandidate(candidate, {
+@@ -65,7 +85,7 @@ export const usePlanningStore = create<PlanningState>((set, get) => ({
+         timeZone,
+         userId: candidate.userId,
+       });
+-      set({ proposal: planned.proposal, plannedTaskId: planned.taskId, loading: false, error: null });
++      set({ proposal: planned.proposal, replanProposal: null, plannedCandidate: candidate, plannedTaskId: planned.taskId, planningRequest: planned.planningRequest, lastCommit: null, loading: false, error: null });
+       return planned.proposal;
+     } catch (error) {
+       const message = errorMessage(error);
+@@ -75,32 +95,48 @@ export const usePlanningStore = create<PlanningState>((set, get) => ({
+   },
+ 
+   updateDraftSlotTime(slotId, startMin, endMin) {
+-    const proposal = get().proposal;
+-    if (!proposal || proposal.status !== 'draft') return;
+-    const nextSlots = proposal.slots.map((slot) => slot.slotId === slotId
+-      ? {
+-        ...slot,
+-        startAt: localMinuteToUnix(proposal.date, startMin, proposal.timeZone),
+-        endAt: localMinuteToUnix(proposal.date, endMin, proposal.timeZone),
+-        reasons: [...slot.reasons.filter((reason) => !reason.startsWith('手动调整')), `手动调整到 ${String(Math.floor(startMin / 60)).padStart(2, '0')}:${String(startMin % 60).padStart(2, '0')}`],
+-      }
+-      : slot);
+-    set({ proposal: { ...proposal, slots: nextSlots } });
++    const { proposal, planningRequest, loading } = get();
++    if (!proposal || proposal.status !== 'draft' || loading) return false;
++    if (!planningRequest) {
++      set({ error: '请先从已确认任务生成真实草稿，再修改时间' });
++      return false;
++    }
++    if (![startMin, endMin].every((value) => Number.isInteger(value) && value >= 0 && value <= 1439)
++      || !proposal.slots.some((slot) => slot.slotId === slotId)) {
++      set({ error: '时间段或分钟范围无效' });
++      return false;
++    }
++    const nextSlots = proposal.slots.map((slot) => slot.slotId === slotId ? {
++      ...slot,
++      startAt: localMinuteToUnix(proposal.date, startMin, proposal.timeZone),
++      endAt: localMinuteToUnix(proposal.date, endMin, proposal.timeZone),
++    } : slot);
++    try {
++      // 手动移动不再属于原备选，清空 alternativeId，重新校验和计算评分。
++      set({ proposal: reviewDraft(planningRequest, proposal, nextSlots), replanProposal: null, error: null });
++      return true;
++    } catch (error) {
++      set({ error: errorMessage(error) });
++      return false;
++    }
+   },
+ 
+   selectAlternative(alternativeId) {
+-    const proposal = get().proposal;
+-    if (!proposal || proposal.status !== 'draft') return;
++    const { proposal, planningRequest, loading } = get();
++    if (!proposal || proposal.status !== 'draft' || loading) return false;
+     const alternative = proposal.alternatives.find((item) => item.id === alternativeId);
+-    if (!alternative) return;
+-    set({
+-      proposal: {
+-        ...proposal,
+-        slots: structuredClone(alternative.slots),
+-        score: alternative.score,
+-        recommendedAlternativeId: alternative.id,
+-      },
+-    });
++    if (!alternative) return false;
++    try {
++      const selected = planningRequest
++        ? reviewDraft(planningRequest, proposal, alternative.slots, alternative.id)
++        : { ...proposal, slots: structuredClone(alternative.slots), score: alternative.score,
++          recommendedAlternativeId: alternative.id };
++      set({ proposal: selected, replanProposal: null, error: null });
++      return true;
++    } catch (error) {
++      set({ error: errorMessage(error) });
++      return false;
++    }
+   },
+ 
+   createReplanPreview(reason) {
+@@ -146,15 +182,29 @@ export const usePlanningStore = create<PlanningState>((set, get) => ({
+   applyReplanAlternative(alternativeId) {
+     const proposal = get().proposal;
+     const replan = get().replanProposal;
+-    if (!proposal || !replan || proposal.status !== 'draft') return;
++    if (!proposal || !replan || proposal.status !== 'draft'
++      || replan.basePlanId !== proposal.planId || replan.basePlanRevision !== proposal.revision) return false;
+     const alternative = replan.alternatives.find((item) => item.id === alternativeId);
+-    if (!alternative) return;
+-    set({ proposal: { ...proposal, slots: structuredClone(alternative.slots), score: alternative.score }, replanProposal: { ...replan, recommendedAlternativeId: alternative.id } });
++    if (!alternative) return false;
++    if (get().loading) return false;
++    const { planningRequest } = get();
++    try {
++      const next = planningRequest
++        ? reviewDraft(planningRequest, proposal, alternative.slots)
++        : { ...proposal, slots: structuredClone(alternative.slots), score: alternative.score, recommendedAlternativeId: undefined };
++      set({ proposal: next, replanProposal: { ...replan, recommendedAlternativeId: alternative.id }, error: null });
++      return true;
++    } catch (error) {
++      set({ error: errorMessage(error) });
++      return false;
++    }
+   },
+ 
+   async commitDraft() {
+-    const { proposal, plannedCandidate, plannedTaskId } = get();
+-    if (!proposal || !plannedCandidate || !plannedTaskId) {
++    const { proposal, plannedCandidate, plannedTaskId, planningRequest, loading } = get();
++    if (loading) throw new Error('正在处理计划，请稍候');
++    if (proposal?.status === 'confirmed' && get().lastCommit) return get().lastCommit!;
++    if (!proposal || proposal.status !== 'draft' || !plannedCandidate || !plannedTaskId || !planningRequest) {
+       const error = new Error('请先从任务收件箱确认一项任务，再保存计划');
+       set({ error: error.message });
+       throw error;
+@@ -165,9 +215,15 @@ export const usePlanningStore = create<PlanningState>((set, get) => ({
+         candidate: plannedCandidate,
+         taskId: plannedTaskId,
+         proposal,
++        planningRequest,
+       }, proposal.timeZone);
+-      await useTimeSlotStore.getState().loadDate(proposal.date);
+-      set({ proposal: committed.committed.plan, lastCommit: committed, loading: false, error: null });
++      // 先标记已确认，再刷新时间轴，刷新失败不能误报已提交的事务失败。
++      set({ proposal: committed.committed.plan, replanProposal: null, lastCommit: committed, loading: false, error: null });
++      try {
++        await useTimeSlotStore.getState().loadDate(proposal.date);
++      } catch {
++        set({ error: '计划已保存，时间轴刷新失败，请重新打开页面' });
++      }
+       return committed;
+     } catch (error) {
+       const message = errorMessage(error);

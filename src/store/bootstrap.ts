@@ -1,6 +1,7 @@
 import type { Repositories } from '@/domain/ports';
 import { toAppError } from '@/domain/errors';
 import { createRepositories, db } from '@/repositories';
+import { IndexedDbPlanningRepository } from '@/repositories/IndexedDbPlanningRepository';
 import { IndexedDbWidgetRepository } from '@/repositories/IndexedDbWidgetRepository';
 import { systemClock, type Clock } from '@/services/clock';
 import { AuthService } from '@/services/authService';
@@ -65,8 +66,9 @@ const contractMetaFactories = {
 const createContractMeta = (producer: keyof typeof contractMetaFactories, correlationId?: string) =>
   contractMetaFactories[producer](correlationId);
 const intakeService = new IntakeService(repos.taskCandidates, clock);
-const planningService = new PlanningService(new MvpPlanningEngine({ newId, now: () => clock.now() }));
-const planCommitService = new PlanCommitService(repos.timeSlots, clock, newId);
+const planningRepository = new IndexedDbPlanningRepository(db);
+const planningService = new PlanningService(new MvpPlanningEngine({ newId, now: () => clock.now() }), planningRepository);
+export const planCommitService = new PlanCommitService(planningRepository, clock, newId);
 export const reminderExecutor = new DelegatingReminderExecutor(new MemoryReminderExecutor());
 export const travelPlanner = new MockTravelPlanner();
 export const travelNegotiationService = new TravelNegotiationService(travelPlanner);

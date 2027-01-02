@@ -14,6 +14,7 @@ import type {
   TimeSlot,
 } from '@/domain/types';
 import type { ExecutionRecord, TaskCandidate } from '@/domain/contracts';
+import type { PlanningRecord } from '@/domain/planningPersistence';
 import type { SyncMetaTable } from './schema';
 import { DB_NAME, DB_VERSION, STORES } from './schema';
 
@@ -46,6 +47,8 @@ export class AppDatabase extends Dexie {
   taskCandidates!: EntityTable<TaskCandidate, 'id'>;
   /** D 模块权威保存的执行事实。 */
   executionRecords!: EntityTable<ExecutionRecord, 'id'>;
+  /** B 模块本地计划记录与确认幂等回执。 */
+  planningRecords!: EntityTable<PlanningRecord, 'id'>;
 
   constructor(name: string = DB_NAME) {
     super(name);

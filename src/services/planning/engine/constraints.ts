@@ -92,7 +92,7 @@ function checkConditions(request: PlanningRequest, input: PlanningTaskInput): Co
 }
 
 /** 仅消费已有契约 DTO，不调用 A/C/D 服务，不修改请求。 */
-export function normalizeProblem(request: PlanningRequest): PlanningProblem {
+export function normalizeProblem(request: PlanningRequest, preparationMinutes = 5): PlanningProblem {
   // 当前 TimeSlot 适配器采用 0–1439 分钟，且只实现上海/UTC 时区。
   // 不默默将其他时区当作 UTC；完整 IANA 时区支持留给独立适配升级。
   if (!['Asia/Shanghai', 'UTC', 'Etc/UTC'].includes(request.timeZone)) {
@@ -106,7 +106,7 @@ export function normalizeProblem(request: PlanningRequest): PlanningProblem {
     throw new DomainError('排程日期或请求时间无效');
   }
   const notBefore = Math.max(dayStart, request.meta.producedAt >= dayStart
-    ? request.meta.producedAt + 5 * MINUTE : dayStart);
+    ? request.meta.producedAt + preparationMinutes * MINUTE : dayStart);
   const fixedBusy = localWindows(request, request.personalContext.protectedRestWindows);
   const focus = localWindows(request, request.personalContext.preferredFocusWindows);
   const existingByTask = new Map<string, TimeRange>();

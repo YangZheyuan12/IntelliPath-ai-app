@@ -42,7 +42,10 @@ export function ChangePreviewPage() {
       pushToast('已确认的计划不能直接覆盖，请回到计划页重新生成草案', 'error');
       return;
     }
-    applyAlternative(selected.id);
+    if (!applyAlternative(selected.id)) {
+      pushToast(usePlanningStore.getState().error ?? '无法采用当前预演方案', 'error');
+      return;
+    }
     pushToast('已采用预演方案，回到计划页确认后才会生效');
     navigate('/planning');
   };

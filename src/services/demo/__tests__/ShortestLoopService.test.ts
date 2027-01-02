@@ -1,10 +1,11 @@
 import 'fake-indexeddb/auto';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ContractProducer } from '@/domain/contracts';
 import type { TimeSlot } from '@/domain/types';
 import { AppDatabase } from '@/repositories/db/DexieDatabase';
 import { IndexedDbTaskCandidateRepository } from '@/repositories/IndexedDbTaskCandidateRepository';
 import { IndexedDbExecutionRecordRepository } from '@/repositories/IndexedDbExecutionRecordRepository';
+import { IndexedDbPlanningRepository } from '@/repositories/IndexedDbPlanningRepository';
 import { IndexedDbTimeSlotRepository } from '@/repositories/IndexedDbTimeSlotRepository';
 import { createFixedClock } from '@/services/clock';
 import { IntakeService } from '@/services/intake';
@@ -32,7 +33,7 @@ afterEach(async () => {
   }));
 });
 
-function createHarness() {
+function createHarness(failReminder = false) {
   const now = Date.parse('2026-12-26T02:00:00Z'); // 上海时间 10:00
   const clock = createFixedClock(now);
   const db = new AppDatabase(`shortest-loop-${dbCounter++}`);
@@ -40,6 +41,7 @@ function createHarness() {
   const candidates = new IndexedDbTaskCandidateRepository(db);
   const executions = new IndexedDbExecutionRecordRepository(db);
   const timeSlots = new IndexedDbTimeSlotRepository(db);
+  const plans = new IndexedDbPlanningRepository(db);
   let id = 0;
   const newId = (prefix: string) => `${prefix}-${++id}`;
   const metaFactories: Record<ContractProducer, ReturnType<typeof createContractMetaFactory>> = {
@@ -52,6 +54,7 @@ function createHarness() {
     metaFactories[producer](correlationId);
   const intake = new IntakeService(candidates, clock);
   const reminders = new MemoryReminderExecutor();
+  if (failReminder) vi.spyOn(reminders, 'execute').mockRejectedValueOnce(new Error('模拟原生提醒失败'));
   const service = new ShortestLoopService({
     clock,
     newId,
@@ -60,17 +63,17 @@ function createHarness() {
     intake,
     context: new DemoContextProvider(),
     personalContext: new DemoPersonalContextProvider(),
-    planning: new PlanningService(new MvpPlanningEngine({ newId, now: () => now })),
-    planCommit: new PlanCommitService(timeSlots, clock, newId),
+    planning: new PlanningService(new MvpPlanningEngine({ newId, now: () => now }), plans),
+    planCommit: new PlanCommitService(plans, clock, newId),
     reminderExecutor: reminders,
     executionLearning: new ExecutionLearningService(executions, () => createMeta('D')),
     timeSlots,
   });
-  return { service, candidates, executions, timeSlots, now };
+  return { service, candidates, executions, timeSlots, now, plans };
 }
 
 describe('第三部分最短闭环', () => {
-  it('拖动后超出截止时间或重复提交发生冲突时不写入', async () => {
+  it('拖动后超出截止时间不写入，同一确认命令重复提交返回原回执', async () => {
     const harness = createHarness();
     const candidate = await harness.service.discoverFromText('复习课程', 'student-1');
     const planned = await harness.service.approveAndPlan({ candidateId: candidate.id, date: '2026-12-26', timeZone: 'Asia/Shanghai', userId: 'student-1' });
@@ -78,8 +81,25 @@ describe('第三部分最短闭环', () => {
     invalid.candidate.timeWindow.latestEnd = invalid.proposal.slots[0].endAt - 1;
     await expect(harness.service.commitPlan(invalid, 'Asia/Shanghai')).rejects.toThrow('允许时段');
     expect(await harness.timeSlots.listByDate('2026-12-26')).toHaveLength(0);
-    await harness.service.commitPlan(planned, 'Asia/Shanghai');
-    await expect(harness.service.commitPlan(planned, 'Asia/Shanghai')).rejects.toThrow('冲突');
+    const committed = await harness.service.commitPlan(planned, 'Asia/Shanghai');
+    const replay = await harness.service.commitPlan(planned, 'Asia/Shanghai');
+    expect(replay.committed).toEqual(committed.committed);
+    expect(replay.reminderPayloads).toEqual(committed.reminderPayloads);
+    expect(await harness.timeSlots.listByDate('2026-12-26')).toHaveLength(1);
+  });
+  it('提醒注册失败不能回滚已确认计划，用同一回执安全重试提醒', async () => {
+    const harness = createHarness(true);
+    const candidate = await harness.service.discoverFromText('复习课程', 'student-1');
+    const planned = await harness.service.approveAndPlan({ candidateId: candidate.id,
+      date: '2026-12-26', timeZone: 'Asia/Shanghai', userId: 'student-1' });
+    const first = await harness.service.commitPlan(planned, 'Asia/Shanghai');
+    expect(first.committed.plan.status).toBe('confirmed');
+    expect(first.reminderRegistrations[0].status).toBe('degraded');
+    expect((await harness.plans.get('student-1', planned.proposal.planId))?.status).toBe('confirmed');
+    const second = await harness.service.commitPlan(planned, 'Asia/Shanghai');
+    expect(second.committed).toEqual(first.committed);
+    expect(second.reminderPayloads).toEqual(first.reminderPayloads);
+    expect(second.reminderRegistrations[0].status).toBe('scheduled');
     expect(await harness.timeSlots.listByDate('2026-12-26')).toHaveLength(1);
   });
   it('聊天识别 → 人工确认 → 排程 → 时间轴 → 通知完成 → 执行记录', async () => {

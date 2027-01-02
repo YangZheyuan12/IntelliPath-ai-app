@@ -26,7 +26,7 @@ import type { SyncState } from '@/domain/sync';
 import type { ExecutionRecord, TaskCandidate } from '@/domain/contracts';
 
 export const DB_NAME = 'daily-schedule';
-export const DB_VERSION = 12;
+export const DB_VERSION = 13;
 
 export interface ItemTable extends Item {}
 export interface TaskTable extends Task {}
@@ -96,6 +96,7 @@ export const SYNC_STATE_KEY = 'state';
  * `commonTasks` 表已随「常用任务」功能下线而废弃，schema **保留空表**（版本红线同上）。
  * v12 变更（IntelliPath 四模块骨架）：新增 `taskCandidates`（A 权威保存待确认任务）与
  * `executionRecords`（D 权威保存执行事实，sourceEventId 唯一以支持事件幂等消费）。
+ * v13 变更（B 模块）：新增本地 planningRecords，初始草稿、确认事件和幂等键与时间轴同库。
  */
 export const STORES = {
   items: '&id, date, sectionId, parentId, [date+sectionId], deletedAt, updatedAt',
@@ -116,6 +117,7 @@ export const STORES = {
   aiAnalyses: '&id, generatedAt',
   taskCandidates: '&id, reviewStatus, confirmedAt',
   executionRecords: '&id, &sourceEventId, taskId, planId, actualActionAt',
+  planningRecords: '&id, userId, [userId+date], [userId+status], &[userId+idempotencyKey]',
 } as const;
 
 export type StoreName = keyof typeof STORES;

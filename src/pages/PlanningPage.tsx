@@ -9,8 +9,9 @@ import { useUiStore } from '@/store/useUiStore';
 import { useDayStore } from '@/store/useDayStore';
 import { useRangeStore } from '@/store/useRangeStore';
 import { monthGrid, monthLabel, toMonthKey, weekKeys, weekdayLabel } from '@/utils/date';
-import type { ConstraintViolation, PlanProposal, PlannedTaskSlot } from '@/domain/contracts';
+import type { ConstraintViolation, PlanProposal, PlannedTaskSlot, PlanningRequest } from '@/domain/contracts';
 import type { TimeSlot } from '@/domain/types';
+import { unixToLocalMinute } from '@/services/planning';
 
 type ViewMode = 'canvas' | 'week' | 'calendar';
 type CanvasNode = {
@@ -30,11 +31,6 @@ const DAY_START = 7 * 60;
 const DAY_END = 22 * 60;
 const PX_PER_MIN = 1.04;
 
-function minutesFromTimestamp(value: number) {
-  const date = new Date(value);
-  return date.getHours() * 60 + date.getMinutes();
-}
-
 function formatMinute(value: number) {
   const hours = Math.floor(value / 60).toString().padStart(2, '0');
   const minutes = (value % 60).toString().padStart(2, '0');
@@ -46,12 +42,12 @@ function formatDate(dateKey: string) {
   return `${Number(month)}月${Number(date)}日`;
 }
 
-function proposalNodes(proposal: PlanProposal): CanvasNode[] {
+function proposalNodes(proposal: PlanProposal, request?: PlanningRequest | null): CanvasNode[] {
   const tasks = proposal.slots.map((slot: PlannedTaskSlot): CanvasNode => ({
     id: slot.slotId,
     content: slot.content,
-    startMin: minutesFromTimestamp(slot.startAt),
-    endMin: minutesFromTimestamp(slot.endAt),
+    startMin: unixToLocalMinute(slot.startAt, proposal.date, proposal.timeZone),
+    endMin: unixToLocalMinute(slot.endAt, proposal.date, proposal.timeZone),
     kind: 'task',
     location: slot.location?.label,
     resource: slot.reasons.find((reason) => reason.includes('电脑')) ? '电脑 + 网络' : undefined,
@@ -65,7 +61,19 @@ function proposalNodes(proposal: PlanProposal): CanvasNode[] {
     { id: 'fixed-class', content: '数据结构 · 固定课程', startMin: 8 * 60, endMin: 9 * 60 + 40, kind: 'fixed', location: '教学楼 A203' },
     { id: 'travel-library', content: '步行到图书馆', startMin: 9 * 60 + 40, endMin: 10 * 60, kind: 'travel', location: '教学楼 → 图书馆' },
   ];
-  return [...demoNodes, ...tasks].sort((a, b) => a.startMin - b.startMin);
+  const fixed: CanvasNode[] = request ? [
+    ...request.existingSlots.map((slot): CanvasNode => ({
+      id: `existing:${slot.id}`, content: '已有时间段', kind: 'fixed',
+      startMin: unixToLocalMinute(slot.startAt, proposal.date, proposal.timeZone),
+      endMin: unixToLocalMinute(slot.endAt ?? slot.startAt + 30 * 60_000, proposal.date, proposal.timeZone),
+    })),
+    ...request.confirmedTravel.map((route): CanvasNode => ({
+      id: `travel:${route.id}`, content: '已确认出行', kind: 'travel',
+      startMin: unixToLocalMinute(route.departAt, proposal.date, proposal.timeZone),
+      endMin: unixToLocalMinute(route.arriveAt, proposal.date, proposal.timeZone),
+    })),
+  ].filter((node) => node.startMin < node.endMin) : proposal.status === 'confirmed' ? [] : demoNodes;
+  return [...fixed, ...tasks].sort((a, b) => a.startMin - b.startMin);
 }
 
 function timeSlotNode(slot: TimeSlot): CanvasNode {
@@ -97,8 +105,9 @@ function violationLabel(code: ConstraintViolation['code']) {
 export function PlanningPage() {
   const navigate = useNavigate();
   const proposal = usePlanningStore((state) => state.proposal);
-  const loadFixture = usePlanningStore((state) => state.loadFixture);
+  const loadSavedOrFixture = usePlanningStore((state) => state.loadSavedOrFixture);
   const plannedCandidate = usePlanningStore((state) => state.plannedCandidate);
+  const planningRequest = usePlanningStore((state) => state.planningRequest);
   const planningLoading = usePlanningStore((state) => state.loading);
   const planningError = usePlanningStore((state) => state.error);
   const generateFromCandidate = usePlanningStore((state) => state.generateFromCandidate);
@@ -117,12 +126,12 @@ export function PlanningPage() {
   const [aiBusy, setAiBusy] = useState(false);
 
   useEffect(() => {
-    if (!proposal) loadFixture();
-  }, [loadFixture, proposal]);
+    if (!proposal) void loadSavedOrFixture(today);
+  }, [loadSavedOrFixture, proposal, today]);
 
   useEffect(() => {
-    if (proposal) setNodes(proposalNodes(proposal));
-  }, [proposal]);
+    if (proposal) setNodes(proposalNodes(proposal, planningRequest));
+  }, [proposal, planningRequest]);
 
   const dateLabel = proposal ? formatDate(proposal.date) : '今天';
   const taskNodes = useMemo(() => nodes.filter((node) => node.kind === 'task'), [nodes]);
@@ -141,7 +150,7 @@ export function PlanningPage() {
   const displayNodesForDate = (dateKey: string): CanvasNode[] => {
     const persisted = rangeSlots.filter((slot) => slot.date === dateKey).map(timeSlotNode);
     const draft = proposal?.date === dateKey
-      ? proposal.slots.filter((slot) => !persisted.some((item) => item.content === slot.content)).map((slot) => proposalNodes({ ...proposal, slots: [slot] }).find((item) => item.kind === 'task')).filter((item): item is CanvasNode => Boolean(item))
+      ? proposal.slots.filter((slot) => !persisted.some((item) => item.id === slot.slotId)).map((slot) => proposalNodes({ ...proposal, slots: [slot] }, planningRequest).find((item) => item.kind === 'task')).filter((item): item is CanvasNode => Boolean(item))
       : [];
     return [...persisted, ...draft].sort((a, b) => a.startMin - b.startMin);
   };
@@ -152,11 +161,11 @@ export function PlanningPage() {
     const duration = node.endMin - node.startMin;
     const startMin = Math.max(DAY_START, Math.min(DAY_END - duration, node.startMin + delta));
     const endMin = startMin + duration;
-    setNodes((current) => current.map((item) => {
-      if (item.id !== id || item.kind !== 'task') return item;
-      return { ...item, startMin, endMin };
-    }));
-    updateDraftSlotTime(id, startMin, endMin);
+    if (!updateDraftSlotTime(id, startMin, endMin)) {
+      pushToast(usePlanningStore.getState().error ?? '不能调整当前计划', 'error');
+    } else {
+      setSelected(null);
+    }
   };
 
   const handleDrop = (event: React.DragEvent<HTMLDivElement>) => {
@@ -169,10 +178,10 @@ export function PlanningPage() {
     if (!node || node.kind !== 'task') return;
     const duration = node.endMin - node.startMin;
     const startMin = Math.max(DAY_START, Math.min(DAY_END - duration, snappedMinute));
-    setNodes((current) => current.map((item) => item.id === id ? { ...item, startMin, endMin: startMin + duration } : item));
-    updateDraftSlotTime(id, startMin, startMin + duration);
+    const changed = updateDraftSlotTime(id, startMin, startMin + duration);
     setDraggingId(null);
-    pushToast(`已吸附到 ${formatMinute(startMin)}，确认计划后生效`);
+    if (changed) pushToast(`已吸附到 ${formatMinute(startMin)}，确认计划后生效`);
+    else pushToast(usePlanningStore.getState().error ?? '不能调整当前计划', 'error');
   };
 
   const runAiPlan = async () => {
@@ -194,8 +203,10 @@ export function PlanningPage() {
 
   const savePlan = async () => {
     try {
-      await commitDraft();
-      pushToast('计划已确认，时间段和提醒已保存');
+      const committed = await commitDraft();
+      if (committed.reminderRegistrations.some((registration) => registration.status !== 'scheduled')) {
+        pushToast('计划已确认，部分提醒未成功注册', 'error');
+      } else pushToast('计划已确认，时间段和提醒已保存');
     } catch (error) {
       pushToast(error instanceof Error ? error.message : '保存计划失败', 'error');
     }
@@ -225,9 +236,9 @@ export function PlanningPage() {
         <section className="rounded-card border border-line bg-surface p-4">
           <div className="flex items-start justify-between gap-3">
             <div>
-              <p className="text-caption font-medium text-accent">AI 排程草案</p>
+              <p className="text-caption font-medium text-accent">{proposal?.status === 'confirmed' ? '已确认计划' : plannedCandidate ? 'AI 排程草案' : '演示草案'}</p>
               <h2 className="mt-1 text-lead font-semibold text-ink">先看关系，再决定是否确认</h2>
-              <p className="mt-1 text-caption leading-5 text-ink-muted">已考虑固定课程、地点移动、电脑资源和你的专注时段。</p>
+              <p className="mt-1 text-caption leading-5 text-ink-muted">已根据输入的时间、资源、个人偏好和可核验条件生成安排。</p>
             </div>
             <button type="button" className="press flex min-h-tap items-center gap-1 rounded-pill bg-accent px-3 text-caption font-medium text-accent-fg" onClick={() => void runAiPlan()} disabled={aiBusy || planningLoading}><Icon name="sparkle" size={15} />{aiBusy || planningLoading ? '生成中…' : plannedCandidate ? '重新排一版' : '让 AI 排一版'}</button>
           </div>
@@ -244,7 +255,7 @@ export function PlanningPage() {
             <div className="space-y-2">
               {proposal.alternatives.map((alternative, index) => {
                 const active = proposal.recommendedAlternativeId === alternative.id;
-                return <button key={alternative.id} type="button" className={`press w-full rounded-card border p-3 text-left ${active ? 'border-accent bg-accent-soft' : 'border-line bg-surface'}`} onClick={() => { selectAlternative(alternative.id); pushToast(`已采用${index === 0 ? '推荐' : '备选'}方案，确认计划后生效`); }}>
+                return <button key={alternative.id} type="button" className={`press w-full rounded-card border p-3 text-left ${active ? 'border-accent bg-accent-soft' : 'border-line bg-surface'}`} disabled={planningLoading || proposal.status !== 'draft'} onClick={() => { if (selectAlternative(alternative.id)) pushToast(`已采用${index === 0 ? '推荐' : '备选'}方案，确认计划后生效`); }}>
                   <div className="flex items-center justify-between gap-2"><span className="text-body font-medium text-ink">{index === 0 ? '推荐方案' : `备选方案 ${index}`}</span><span className="text-caption text-ink-muted">评分 {Math.round(alternative.score)}</span></div>
                   <p className="mt-1 text-caption leading-5 text-ink-muted">{alternative.tradeOffs.join('；') || '保持当前任务顺序'}</p>
                   {active && <span className="mt-2 inline-flex rounded-pill bg-accent px-2 py-1 text-caption text-accent-fg">当前采用</span>}
@@ -310,7 +321,7 @@ export function PlanningPage() {
                   const cardClass = node.kind === 'fixed' ? 'border-ink-faint bg-surface-sunken text-ink-muted' : node.kind === 'travel' ? 'border-accent/30 bg-accent-soft text-accent' : 'border-accent/40 bg-accent text-accent-fg';
                   return (
                     <div key={node.id} className="absolute left-3 right-3" style={{ top, height }}>
-                      <div draggable={node.kind === 'task'} onDragStart={(event) => { event.dataTransfer.setData('text/plain', node.id); setDraggingId(node.id); }} onDragEnd={() => setDraggingId(null)} onClick={() => setSelected(node)} className={`press h-full cursor-grab overflow-hidden rounded-card border p-3 shadow-card transition-opacity ${cardClass} ${isDragging ? 'opacity-40' : 'opacity-100'}`}>
+                      <div draggable={node.kind === 'task' && proposal?.status === 'draft' && Boolean(plannedCandidate) && !planningLoading} onDragStart={(event) => { event.dataTransfer.setData('text/plain', node.id); setDraggingId(node.id); }} onDragEnd={() => setDraggingId(null)} onClick={() => setSelected(node)} className={`press h-full cursor-grab overflow-hidden rounded-card border p-3 shadow-card transition-opacity ${cardClass} ${isDragging ? 'opacity-40' : 'opacity-100'}`}>
                         <div className="flex items-start justify-between gap-2"><div className="min-w-0"><p className="truncate text-body font-medium">{node.content}</p><p className="mt-1 text-caption opacity-80">{formatMinute(node.startMin)} — {formatMinute(node.endMin)}</p></div>{node.kind === 'task' && <Icon name="grip" size={16} />}</div>
                         {node.location && <p className="mt-2 truncate text-caption opacity-80">{node.kind === 'travel' ? '↗ ' : '⌖ '}{node.location}</p>}
                       </div>
@@ -325,7 +336,7 @@ export function PlanningPage() {
 
         <div className="grid grid-cols-2 gap-2">
           <button type="button" className="press rounded-card border border-line bg-surface py-3 text-body font-medium text-ink" onClick={() => navigate('/planning/travel')}>协定出行</button>
-          <button type="button" className="press rounded-card bg-accent py-3 text-body font-medium text-accent-fg disabled:opacity-50" onClick={() => void savePlan()} disabled={planningLoading || proposal?.status === 'confirmed' || hasConflict}>{proposal?.status === 'confirmed' ? '计划已确认' : hasConflict ? '先处理冲突' : planningLoading ? '保存中…' : '确认计划'}</button>
+          <button type="button" className="press rounded-card bg-accent py-3 text-body font-medium text-accent-fg disabled:opacity-50" onClick={() => void savePlan()} disabled={planningLoading || !plannedCandidate || proposal?.status !== 'draft' || hasConflict}>{proposal?.status === 'confirmed' ? '计划已确认' : hasConflict ? '先处理冲突' : planningLoading ? '保存中…' : '确认计划'}</button>
         </div>
       </main>
 
