@@ -70,7 +70,11 @@ function unwrap<T>(result: { ok: true; data: T } | { ok: false; error: { message
 export class ShortestLoopService {
   constructor(private readonly deps: Dependencies) {}
 
-  async discoverFromText(text: string, userId = 'demo-user'): Promise<TaskCandidate> {
+  async discoverFromText(
+    text: string,
+    userId = 'demo-user',
+    options: { repeatableDemo?: boolean } = {},
+  ): Promise<TaskCandidate> {
     const trimmed = text.trim();
     if (!trimmed) throw new DomainError('请先输入一段待识别内容');
     const now = this.deps.clock.now();
@@ -88,8 +92,37 @@ export class ShortestLoopService {
     }]);
     const candidate = candidates[0];
     if (!candidate) throw new DomainError('没有从这段内容中识别出任务');
-    await this.deps.intake.save([candidate]);
-    return candidate;
+    // 真实识别继续去重；显式演示按钮允许每次创建独立的演示任务。
+    return this.deps.intake.savePending(options.repeatableDemo
+      ? { ...candidate, dedupeKey: `${userId}:demo:${candidate.id}` }
+      : candidate);
+  }
+
+  /** 用户主动新增任务，无需 AI 提取；与识别任务共享 A → B 确认入口。 */
+  async addManualCandidate(text: string, userId = 'demo-user'): Promise<TaskCandidate> {
+    const title = text.trim();
+    if (!title) throw new DomainError('任务标题不能为空');
+    const id = this.deps.newId('candidate');
+    return this.deps.intake.savePending({
+      id,
+      userId,
+      dedupeKey: `${userId}:manual:${id}`,
+      revision: 1,
+      title: title.slice(0, 80),
+      description: title,
+      expectedDurationMin: 60,
+      timeWindow: {},
+      dependencies: [],
+      resources: [],
+      conditions: { environment: 'either' },
+      importance: 3,
+      urgency: 3,
+      energyDemand: 'medium',
+      geofenceReminderRequested: false,
+      evidence: [{ sourceType: 'manual', excerpt: title.slice(0, 160), capturedAt: this.deps.clock.now(), confidence: 1 }],
+      extractionConfidence: 1,
+      reviewStatus: 'pending',
+    });
   }
 
   async approveAndPlan(input: {

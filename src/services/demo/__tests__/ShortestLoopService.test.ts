@@ -73,6 +73,61 @@ function createHarness(failReminder = false) {
 }
 
 describe('第三部分最短闭环', () => {
+  it('重复识别未确认文本时返回实际在库的 ID，而非被去重丢弃的新 ID', async () => {
+    const { service, candidates } = createHarness();
+    const text = '周五前在图书馆完成小组报告，需要电脑和网络。';
+    const first = await service.discoverFromText(text, 'student-1');
+    const second = await service.discoverFromText(text, 'student-1');
+    expect(second.id).toBe(first.id);
+    expect(await candidates.get(second.id)).toEqual(second);
+    expect(await candidates.listPending()).toHaveLength(1);
+    const planned = await service.approveAndPlan({ candidateId: second.id, date: '2026-12-26', timeZone: 'Asia/Shanghai', userId: 'student-1' });
+    expect(planned.proposal.slots).toHaveLength(1);
+  });
+  it('重复识别已确认或已忽略的原文，不展示不存在的新任务', async () => {
+    const { service, candidates } = createHarness();
+    const confirmed = await service.discoverFromText('已经确认的内容', 'student-1');
+    await service.approveAndPlan({ candidateId: confirmed.id, date: '2026-12-26', timeZone: 'Asia/Shanghai', userId: 'student-1' });
+    await expect(service.discoverFromText('已经确认的内容', 'student-1')).rejects.toThrow('已经确认');
+    const ignored = await service.discoverFromText('已经忽略的内容', 'student-1');
+    await candidates.upsertMany([{ ...ignored, reviewStatus: 'ignored' }]);
+    await expect(service.discoverFromText('已经忽略的内容', 'student-1')).rejects.toThrow('已经忽略');
+    expect(await candidates.listAll()).toHaveLength(2);
+    expect(await candidates.listPending()).toHaveLength(0);
+  });
+
+  it('显式重复演示不会被旧已确认任务去重，两个独立计划均可保存', async () => {
+    const { service, candidates, timeSlots } = createHarness();
+    const text = '周五前在图书馆完成小组报告，需要电脑和网络。';
+    const old = await service.discoverFromText(text, 'student-1');
+    const input = { date: '2026-12-26', timeZone: 'Asia/Shanghai', userId: 'student-1' };
+    await service.commitPlan(await service.approveAndPlan({ ...input, candidateId: old.id }), input.timeZone);
+    const firstDemo = await service.discoverFromText(text, input.userId, { repeatableDemo: true });
+    const secondDemo = await service.discoverFromText(text, input.userId, { repeatableDemo: true });
+    expect(new Set([old.id, firstDemo.id, secondDemo.id]).size).toBe(3);
+    expect(await candidates.get(firstDemo.id)).toEqual(firstDemo);
+    expect(await candidates.get(secondDemo.id)).toEqual(secondDemo);
+    await service.commitPlan(await service.approveAndPlan({ ...input, candidateId: firstDemo.id }), input.timeZone);
+    expect(await timeSlots.listByDate(input.date)).toHaveLength(2);
+  });
+
+  it('手动新建无需识别，可重复创建同名任务并确认、排程、保存', async () => {
+    const { service, candidates, timeSlots } = createHarness();
+    await expect(service.addManualCandidate('   ', 'student-1')).rejects.toThrow('不能为空');
+    const first = await service.addManualCandidate('复习高数', 'student-1');
+    const second = await service.addManualCandidate('复习高数', 'student-1');
+    expect(second.id).not.toBe(first.id);
+    expect(await candidates.get(first.id)).toEqual(first);
+    expect(await candidates.get(second.id)).toEqual(second);
+    expect(first.evidence[0].sourceType).toBe('manual');
+    const input = { date: '2026-12-26', timeZone: 'Asia/Shanghai', userId: 'student-1' };
+    const planned = await service.approveAndPlan({ ...input, candidateId: first.id });
+    expect(planned.proposal.slots).toHaveLength(1);
+    expect(planned.proposal.violations).toEqual([]);
+    await service.commitPlan(planned, input.timeZone);
+    expect(await timeSlots.listByDate(input.date)).toMatchObject([{ content: '复习高数' }]);
+  });
+
   it('拖动后超出截止时间不写入，同一确认命令重复提交返回原回执', async () => {
     const harness = createHarness();
     const candidate = await harness.service.discoverFromText('复习课程', 'student-1');

@@ -26,6 +26,27 @@ export class IntakeService {
   }
 
   /**
+   * 返回真正写入数据库的待确认对象。仓储可能按 dedupeKey 丢弃新 ID，
+   * 因此不能直接把提取器返回的对象交给页面。
+   */
+  async savePending(candidate: TaskCandidate): Promise<TaskCandidate> {
+    if (candidate.reviewStatus !== 'pending') throw new DomainError('只接受待确认的新任务');
+    await this.save([candidate]);
+    const stored = await this.repository.get(candidate.id)
+      ?? (await this.repository.listAll()).find((item) =>
+        item.userId === candidate.userId && item.dedupeKey === candidate.dedupeKey);
+    if (!stored || stored.userId !== candidate.userId) {
+      throw new DomainError('任务未成功保存，请重新添加');
+    }
+    if (stored.reviewStatus !== 'pending') {
+      throw new DomainError(stored.reviewStatus === 'confirmed'
+        ? '相同事项已经确认，请勿重复识别；如需再次安排，请手动添加新任务'
+        : '相同事项已经忽略；如需重新安排，请手动添加新任务');
+    }
+    return stored;
+  }
+
+  /**
    * 用户在「待过目」阶段补充或修正识别结果。
    *
    * 这里复用 Clarification 契约允许的字段，避免 UI 自己拼出一套与 A/B

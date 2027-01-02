@@ -7,7 +7,6 @@ import { Sheet, SheetActionButton } from '@/components/ui/Sheet';
 import { useDayStore } from '@/store/useDayStore';
 import { useIntakeStore } from '@/store/useIntakeStore';
 import { usePlanningStore } from '@/store/usePlanningStore';
-import { useTaskStore } from '@/store/useTaskStore';
 import { useUiStore } from '@/store/useUiStore';
 import type { TaskCandidate } from '@/domain/contracts';
 
@@ -33,12 +32,14 @@ export function TaskInboxHubPage() {
   const { candidates, loading, error, loadPending, confirm, ignore, updateCandidate } = useIntakeStore();
   const discoverFromText = useIntakeStore((state) => state.discoverFromText);
   const generateFromCandidate = usePlanningStore((state) => state.generateFromCandidate);
-  const addTask = useTaskStore((state) => state.add);
+  const addManualCandidate = useIntakeStore((state) => state.addManualCandidate);
   const pushToast = useUiStore((state) => state.pushToast);
   const [tab, setTab] = useState<InboxTab>('pending');
   const [manualOpen, setManualOpen] = useState(false);
   const [manualText, setManualText] = useState('');
   const [manualMode, setManualMode] = useState<'task' | 'discover'>('task');
+  const [adding, setAdding] = useState(false);
+  const [confirming, setConfirming] = useState(false);
   const [confirmedTitles, setConfirmedTitles] = useState<string[]>([]);
   const [editingCandidate, setEditingCandidate] = useState<TaskCandidate | null>(null);
   const [editTitle, setEditTitle] = useState('');
@@ -63,6 +64,8 @@ export function TaskInboxHubPage() {
   }, [pendingCount]);
 
   const handleConfirm = async (id: string) => {
+    if (confirming) return;
+    setConfirming(true);
     try {
       const candidate = await confirm(id);
       setConfirmedTitles((current) => [candidate.title, ...current]);
@@ -71,24 +74,31 @@ export function TaskInboxHubPage() {
       navigate('/planning');
     } catch (error) {
       pushToast(error instanceof Error ? error.message : '确认或排程失败', 'error');
+      await loadPending();
+    } finally {
+      setConfirming(false);
     }
   };
 
   const handleManualAdd = async () => {
     const content = manualText.trim();
-    if (!content) return;
+    if (!content || adding) return;
+    setAdding(true);
     try {
       if (manualMode === 'discover') {
         await discoverFromText(content);
         pushToast('已识别，等你确认后才会进入排程');
       } else {
-        addTask(date, content);
-        pushToast('已加入今日任务');
+        await addManualCandidate(content);
+        pushToast('已添加任务，请确认后生成排程');
       }
+      setTab('pending');
       setManualText('');
       setManualOpen(false);
     } catch (error) {
       pushToast(error instanceof Error ? error.message : '处理失败', 'error');
+    } finally {
+      setAdding(false);
     }
   };
 
@@ -98,11 +108,15 @@ export function TaskInboxHubPage() {
   };
 
   const loadDemoCandidate = async () => {
+    if (adding) return;
+    setAdding(true);
     try {
-      await discoverFromText('周五前在图书馆完成小组报告，需要电脑和网络。');
+      await discoverFromText('周五前在图书馆完成小组报告，需要电脑和网络。', { repeatableDemo: true });
       pushToast('已生成一条演示识别结果');
     } catch (error) {
       pushToast(error instanceof Error ? error.message : '生成演示事项失败', 'error');
+    } finally {
+      setAdding(false);
     }
   };
 
@@ -168,7 +182,7 @@ export function TaskInboxHubPage() {
           <button
             type="button"
             className="press inline-flex min-h-tap items-center gap-1 rounded-pill bg-accent-soft px-3 text-caption font-medium text-accent"
-            onClick={() => setManualOpen(true)}
+            onClick={() => { setManualMode('task'); setManualOpen(true); }}
           >
             <Icon name="plus" size={15} />
             手动添加
@@ -240,14 +254,15 @@ export function TaskInboxHubPage() {
               <div className="rounded-card border border-dashed border-line bg-surface p-5 text-center">
                 <p className="text-lead font-medium text-ink">收件箱很干净</p>
                 <p className="mt-1 text-body text-ink-muted">你可以粘贴一段文字，让 AI 帮你提取事项。</p>
-                <button type="button" className="press mt-4 rounded-pill bg-accent-soft px-4 py-2 text-body font-medium text-accent" onClick={() => void loadDemoCandidate()}>生成演示识别结果</button>
+                <button type="button" className="press mt-4 rounded-pill bg-accent-soft px-4 py-2 text-body font-medium text-accent" disabled={adding || loading} onClick={() => void loadDemoCandidate()}>生成演示识别结果</button>
               </div>
             )}
             {candidates.map((candidate) => (
               <article key={candidate.id} className="rounded-card border border-line bg-surface p-3">
                 <TaskCandidateCard
                   candidate={candidate}
-                  confirmText="确认并排程"
+                  confirmText={confirming ? '正在排程…' : '确认并排程'}
+                  disabled={confirming}
                   onConfirm={() => void handleConfirm(candidate.id)}
                   onIgnore={() => void ignore(candidate.id)}
                   onDetails={() => openCandidateDetails(candidate)}
@@ -300,11 +315,11 @@ export function TaskInboxHubPage() {
         )}
       </main>
 
-      <Sheet open={manualOpen} onClose={() => setManualOpen(false)} title={manualMode === 'discover' ? '识别一段文字' : '添加任务'} action={<SheetActionButton onClick={() => void handleManualAdd()}>{manualMode === 'discover' ? '开始识别' : '加入今日'}</SheetActionButton>}>
+      <Sheet open={manualOpen} onClose={() => setManualOpen(false)} title={manualMode === 'discover' ? '识别一段文字' : '添加任务'} action={<SheetActionButton disabled={adding || !manualText.trim()} onClick={() => void handleManualAdd()}>{adding ? '保存中…' : manualMode === 'discover' ? '开始识别' : '添加到待过目'}</SheetActionButton>}>
         <div className="space-y-3 pt-4">
           <label className="text-caption font-medium text-ink-muted" htmlFor="manual-task">{manualMode === 'discover' ? '把聊天、通知或备忘录中的文字粘贴进来' : '你想记下什么？'}</label>
           <textarea id="manual-task" autoFocus value={manualText} onChange={(event) => setManualText(event.target.value)} placeholder={manualMode === 'discover' ? '例如：周五前在图书馆完成小组报告，需要电脑和网络。' : '例如：周五前提交实验报告'} className="min-h-[120px] w-full resize-none rounded-card border border-line bg-surface-sunken p-3 text-body text-ink outline-none focus:border-accent" />
-          <p className="text-caption leading-5 text-ink-faint">{manualMode === 'discover' ? '识别结果会先进入待过目列表，确认后才会生成排程。' : '先进入任务清单，稍后可以在计划画布中拖到合适的时间。'}</p>
+          <p className="text-caption leading-5 text-ink-faint">{manualMode === 'discover' ? '识别结果会先进入待过目列表，确认后才会生成排程。' : '先进入待过目列表，可编辑预计时长、优先级和约束，确认后生成排程。'}</p>
         </div>
       </Sheet>
 

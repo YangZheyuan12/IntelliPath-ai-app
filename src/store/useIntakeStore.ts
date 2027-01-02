@@ -16,7 +16,8 @@ interface IntakeState {
     id: string,
     updates: TaskClarificationResponse['updates'],
   ) => Promise<TaskCandidate>;
-  discoverFromText: (text: string) => Promise<TaskCandidate>;
+  discoverFromText: (text: string, options?: { repeatableDemo?: boolean }) => Promise<TaskCandidate>;
+  addManualCandidate: (text: string) => Promise<TaskCandidate>;
 }
 
 export const useIntakeStore = create<IntakeState>((set) => ({
@@ -47,9 +48,14 @@ export const useIntakeStore = create<IntakeState>((set) => ({
     }));
     return updated;
   },
-  async discoverFromText(text) {
-    const candidate = await shortestLoopService.discoverFromText(text, 'demo-user');
-    set((state) => ({ candidates: [candidate, ...state.candidates] }));
+  async discoverFromText(text, options) {
+    const candidate = await shortestLoopService.discoverFromText(text, 'demo-user', options);
+    set((state) => ({ candidates: [candidate, ...state.candidates.filter((item) => item.id !== candidate.id)] }));
+    return candidate;
+  },
+  async addManualCandidate(text) {
+    const candidate = await shortestLoopService.addManualCandidate(text, 'demo-user');
+    set((state) => ({ candidates: [candidate, ...state.candidates.filter((item) => item.id !== candidate.id)] }));
     return candidate;
   },
 }));

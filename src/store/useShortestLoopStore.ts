@@ -58,7 +58,7 @@ export const useShortestLoopStore = create<ShortestLoopState>((set, get) => ({
   async discover() {
     set({ busy: true, error: null });
     try {
-      const candidate = await shortestLoopService.discoverFromText(get().inputText, 'demo-user');
+      const candidate = await shortestLoopService.discoverFromText(get().inputText, 'demo-user', { repeatableDemo: true });
       set({ candidate, stage: 'discovered', busy: false, planned: null, committed: null, completedSlot: null, executionRecord: null });
     } catch (error) {
       set({ busy: false, error: error instanceof Error ? error.message : '识别失败' });
