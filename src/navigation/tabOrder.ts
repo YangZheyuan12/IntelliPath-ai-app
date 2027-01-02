@@ -6,8 +6,8 @@
  * 它和底部导航栏的排列必须完全一致，否则滑一下会跳错页。
  */
 
-/** 五个主 Tab 的路由，索引顺序即左右排列顺序 */
-export const TAB_ORDER = ['/today', '/tasks', '/timeline', '/calendar', '/me'] as const;
+/** 四个主 Tab 的路由，索引顺序即左右排列顺序 */
+export const TAB_ORDER = ['/today', '/tasks', '/planning', '/me'] as const;
 
 export type TabPath = (typeof TAB_ORDER)[number];
 

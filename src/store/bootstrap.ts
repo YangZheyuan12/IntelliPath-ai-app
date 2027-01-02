@@ -1,6 +1,7 @@
 import type { Repositories } from '@/domain/ports';
 import { toAppError } from '@/domain/errors';
-import { createRepositories } from '@/repositories';
+import { createRepositories, db } from '@/repositories';
+import { IndexedDbWidgetRepository } from '@/repositories/IndexedDbWidgetRepository';
 import { systemClock, type Clock } from '@/services/clock';
 import { AuthService } from '@/services/authService';
 import { LocalAuthGateway } from '@/platform/auth/localAuthGateway';
@@ -14,6 +15,30 @@ import { AiService } from '@/services/aiService';
 import { createAiGateway } from '@/platform/ai';
 import { SecureAiKeyStore } from '@/platform/ai/secureAiKeyStore';
 import { PURGE_AFTER_MS } from '@/domain/constants';
+import { newId } from '@/services/idService';
+import { createContractMetaFactory } from '@/services/contracts';
+import { IntakeService } from '@/services/intake';
+import { RuleBasedIntakeExtractor } from '@/platform/intakeAi';
+import {
+  MvpPlanningEngine,
+  PlanCommitService,
+  PlanningService,
+} from '@/services/planning';
+import {
+  ContextExecutionCoordinator,
+  DelegatingReminderExecutor,
+  DemoContextProvider,
+  MemoryContextEventBus,
+  MemoryReminderExecutor,
+  TimelineExecutionApplier,
+} from '@/services/context';
+import {
+  DemoPersonalContextProvider,
+  ExecutionLearningService,
+} from '@/services/personalization';
+import { RhythmInsightEngine } from '@/services/insights';
+import { ShortestLoopService } from '@/services/demo';
+import { MockTravelPlanner, TravelNegotiationService } from '@/services/travel';
 
 /**
  * 依赖装配。
@@ -23,8 +48,65 @@ import { PURGE_AFTER_MS } from '@/domain/constants';
  */
 
 export const repos: Repositories = createRepositories();
+export const widgetRepository = new IndexedDbWidgetRepository(db);
 export const clock: Clock = systemClock;
 export const undoService = new UndoService(clock);
+
+/*
+ * IntelliPath 最短闭环装配。
+ * 固定上下文与本地规则提取器都是可替换适配器；编排器只依赖冻结契约。
+ */
+const contractMetaFactories = {
+  A: createContractMetaFactory('A', clock, () => newId('request')),
+  B: createContractMetaFactory('B', clock, () => newId('request')),
+  C: createContractMetaFactory('C', clock, () => newId('request')),
+  D: createContractMetaFactory('D', clock, () => newId('request')),
+};
+const createContractMeta = (producer: keyof typeof contractMetaFactories, correlationId?: string) =>
+  contractMetaFactories[producer](correlationId);
+const intakeService = new IntakeService(repos.taskCandidates, clock);
+const planningService = new PlanningService(new MvpPlanningEngine({ newId, now: () => clock.now() }));
+const planCommitService = new PlanCommitService(repos.timeSlots, clock, newId);
+export const reminderExecutor = new DelegatingReminderExecutor(new MemoryReminderExecutor());
+export const travelPlanner = new MockTravelPlanner();
+export const travelNegotiationService = new TravelNegotiationService(travelPlanner);
+export const demoPersonalContextProvider = new DemoPersonalContextProvider();
+export const rhythmInsightEngine = new RhythmInsightEngine();
+const executionLearning = new ExecutionLearningService(
+  repos.executionRecords,
+  () => createContractMeta('D'),
+);
+export const contextEventBus = new MemoryContextEventBus();
+const timelineExecutionApplier = new TimelineExecutionApplier(repos.timeSlots);
+export const contextExecutionCoordinator = new ContextExecutionCoordinator({
+  reminderExecutor,
+  executionLearning,
+  createMeta: (correlationId) => createContractMeta('C', correlationId),
+  now: () => clock.now(),
+  newId,
+  sinks: {
+    publishExecutionAction: async (event) => {
+      await timelineExecutionApplier.apply(event);
+      await contextEventBus.publishExecutionAction(event);
+    },
+    publishContextChanged: (event) => contextEventBus.publishContextChanged(event),
+  },
+});
+
+export const shortestLoopService = new ShortestLoopService({
+  clock,
+  newId,
+  createMeta: createContractMeta,
+  extractor: new RuleBasedIntakeExtractor({ newId: () => newId('candidate') }),
+  intake: intakeService,
+  context: new DemoContextProvider(),
+  personalContext: demoPersonalContextProvider,
+  planning: planningService,
+  planCommit: planCommitService,
+  reminderExecutor,
+  executionLearning,
+  timeSlots: repos.timeSlots,
+});
 
 /*
  * 账号与权益装配（本地优先：全部端点都是本机实现，零网络请求）。

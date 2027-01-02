@@ -7,8 +7,7 @@ import { useKeyboardVisible, KEYBOARD_HIDDEN_CLASS } from '@/hooks/useKeyboardVi
 const TABS = [
   { to: '/today', label: '今日', icon: 'sun' },
   { to: '/tasks', label: '任务', icon: 'task' },
-  { to: '/timeline', label: '时间轴', icon: 'clock' },
-  { to: '/calendar', label: '日历', icon: 'calendar' },
+  { to: '/planning', label: '计划', icon: 'calendar' },
   { to: '/me', label: '我的', icon: 'user' },
 ] as const satisfies readonly { to: string; label: string; icon: IconName }[];
 
@@ -31,7 +30,7 @@ const TABS = [
  * 这是全应用唯一一处「滑动」，也是用户确认「页面真的换了」的第一反馈 ——
  * 页面本身只在内容层做落定（外层不能用 transform，理由见 AppShell 注释）。
  *
- * 微信小程序 tabBar 支持 2–5 项，5 项在规范之内，二期可直接使用原生 tabBar。
+ * 微信小程序 tabBar 支持 2–5 项；当前产品保留四个高频入口，执行能力下沉到通知、卡片和弹窗。
  *
  * ⚠️ 键盘弹起时**整条收下去**（`useKeyboardVisible`）。
  * `fixed bottom-0` 在原生壳里并不等于「钉在屏幕底」：Android 走

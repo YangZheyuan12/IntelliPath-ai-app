@@ -1,11 +1,14 @@
 import type {
   Confidence,
+  CommandMeta,
   ContractMeta,
   ContractResult,
   EntityId,
   LocationRef,
   ResourceRequirement,
   UnixMs,
+  EventMeta,
+  IanaTimeZone,
 } from './common';
 
 export interface WeatherContext {
@@ -24,9 +27,12 @@ export interface ContextPermissionState {
 
 export interface ContextSnapshot {
   snapshotId: EntityId;
+  userId: EntityId;
   capturedAt: UnixMs;
   expiresAt: UnixMs;
   currentLocation?: LocationRef;
+  locationCapturedAt?: UnixMs;
+  locationAccuracyMeters?: number;
   weather?: WeatherContext;
   networkAvailable: boolean;
   permissions: ContextPermissionState;
@@ -40,6 +46,8 @@ export interface ContextSnapshot {
 
 export interface ContextQuery {
   meta: ContractMeta;
+  userId: EntityId;
+  timeZone: IanaTimeZone;
   at: UnixMs;
   destination?: LocationRef;
   requiredCapabilities: Array<'location' | 'weather' | 'network' | 'resources'>;
@@ -52,18 +60,32 @@ export interface ContextProvider {
 
 export interface TravelPlanRequest {
   meta: ContractMeta;
+  userId: EntityId;
+  timeZone: IanaTimeZone;
   taskId: EntityId;
   origin: LocationRef;
   destination: LocationRef;
   arriveBefore: UnixMs;
   allowedModes: Array<'walk' | 'bike' | 'bus' | 'drive'>;
   maxCost?: number;
+  currency?: string;
+  departureAfter?: UnixMs;
+  constraints?: {
+      avoidModes?: Array<'walk' | 'bike' | 'bus' | 'drive'>;
+      maxDurationMin?: number;
+      bufferMin?: number;
+      avoidTolls?: boolean;
+    notes?: string[];
+  };
   weather?: WeatherContext;
   companionRequired: boolean;
+  conversationId?: EntityId;
 }
 
 export interface TravelProposal {
   id: EntityId;
+  userId: EntityId;
+  requestId: string;
   taskId: EntityId;
   revision: number;
   mode: 'walk' | 'bike' | 'bus' | 'drive';
@@ -78,8 +100,12 @@ export interface TravelProposal {
   status: 'proposed' | 'confirmed' | 'rejected' | 'expired';
 }
 
+export type ConfirmedTravelProposal = TravelProposal & { status: 'confirmed' };
+
 export interface TravelProposalSet {
   requestId: string;
+  revision: number;
+  userId: EntityId;
   proposals: TravelProposal[];
   recommendedProposalId?: EntityId;
   generatedAt: UnixMs;
@@ -90,9 +116,16 @@ export interface TravelProposalSet {
 export interface TravelPlannerPort {
   proposeTravel(request: TravelPlanRequest): Promise<ContractResult<TravelProposalSet>>;
   confirmTravel(
-    proposalId: EntityId,
-    expectedRevision: number,
-  ): Promise<ContractResult<TravelProposal>>;
+    command: ConfirmTravelCommand,
+  ): Promise<ContractResult<ConfirmedTravelProposal>>;
+}
+
+export interface ConfirmTravelCommand {
+  meta: CommandMeta;
+  userId: EntityId;
+  proposalId: EntityId;
+  proposalSetRevision: number;
+  expectedRevision: number;
 }
 
 export interface GeofenceRule {
@@ -109,6 +142,9 @@ export interface GeofenceRule {
 
 export interface ReminderPayload {
   reminderId: EntityId;
+  userId: EntityId;
+  planId: EntityId;
+  slotId?: EntityId;
   taskId: EntityId;
   planRevision: number;
   title: string;
@@ -120,9 +156,27 @@ export interface ReminderPayload {
 }
 
 export type ReminderCommand =
-  | { type: 'schedule'; payload: ReminderPayload }
-  | { type: 'update'; payload: ReminderPayload }
-  | { type: 'cancel'; reminderId: EntityId; reason: string };
+  | {
+      type: 'schedule';
+      meta: CommandMeta;
+      expectedPlanRevision: number;
+      payload: ReminderPayload;
+    }
+  | {
+      type: 'update';
+      meta: CommandMeta;
+      expectedPlanRevision: number;
+      payload: ReminderPayload;
+    }
+  | {
+      type: 'cancel';
+      meta: CommandMeta;
+      userId: EntityId;
+      planId: EntityId;
+      reminderId: EntityId;
+      expectedPlanRevision: number;
+      reason: string;
+    };
 
 export interface ReminderRegistration {
   reminderId: EntityId;
@@ -130,6 +184,11 @@ export interface ReminderRegistration {
   platformRegistrationId?: string;
   effectiveTriggerAt?: UnixMs;
   warnings: string[];
+  degradedReason?:
+    | 'permission_denied'
+    | 'platform_limit'
+    | 'unsupported_trigger'
+    | 'unknown';
 }
 
 /** B 调用、C 实现的提醒执行端口。 */
@@ -138,21 +197,28 @@ export interface ReminderExecutorPort {
 }
 
 export interface ExecutionActionEvent {
-  eventId: string;
+  meta: EventMeta;
+  userId: EntityId;
+  planId: EntityId;
+  slotId?: EntityId;
   taskId: EntityId;
   reminderId?: EntityId;
   planRevision: number;
   action: 'complete' | 'snooze_15m' | 'replan' | 'dismiss';
   source: 'notification' | 'widget' | 'geofence' | 'app';
-  occurredAt: UnixMs;
-  idempotencyKey: string;
+  details?: {
+    snoozeUntil?: UnixMs;
+    reason?: string;
+    actualStartAt?: UnixMs;
+    actualEndAt?: UnixMs;
+  };
 }
 
 export interface ContextChangedEvent {
-  eventId: string;
+  meta: EventMeta;
+  userId: EntityId;
   previousSnapshotId?: EntityId;
   current: ContextSnapshot;
   changedFields: Array<'location' | 'weather' | 'network' | 'permissions' | 'resources'>;
   significance: 'minor' | 'replan_recommended' | 'replan_required';
-  occurredAt: UnixMs;
 }

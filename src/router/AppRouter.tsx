@@ -10,6 +10,14 @@ import { TimetableImportPage } from '@/pages/TimetableImportPage';
 import { CalendarPage } from '@/pages/CalendarPage';
 import { MePage } from '@/pages/MePage';
 import { AiAnalysisPage } from '@/pages/AiAnalysisPage';
+import { TaskInboxPage } from '@/pages/TaskInboxPage';
+import { TaskInboxHubPage } from '@/pages/TaskInboxHubPage';
+import { PlanningPage } from '@/pages/PlanningPage';
+import { ChangePreviewPage } from '@/pages/ChangePreviewPage';
+import { InsightsPage } from '@/pages/InsightsPage';
+import { ShortestLoopPage } from '@/pages/ShortestLoopPage';
+import { TravelPlanningPage } from '@/pages/TravelPlanningPage';
+import { ContextIntegrationPage } from '@/pages/ContextIntegrationPage';
 
 /**
  * 路由。
@@ -26,7 +34,8 @@ export function AppRouter() {
           <Route path="/today" element={<TodayPage />} />
           <Route path="/section/:sectionId" element={<SectionPage />} />
           <Route path="/week-section/:sectionId" element={<SectionWeekPage />} />
-          <Route path="/tasks" element={<TasksPage />} />
+          <Route path="/tasks" element={<TaskInboxHubPage />} />
+          <Route path="/tasks/list" element={<TasksPage />} />
           <Route path="/tasks/deadline" element={<TaskKindPage kind="deadline" />} />
           <Route path="/tasks/goal" element={<TaskKindPage kind="goal" />} />
           <Route path="/timeline" element={<TimelinePage />} />
@@ -34,6 +43,14 @@ export function AppRouter() {
           <Route path="/calendar" element={<CalendarPage />} />
           <Route path="/me" element={<MePage />} />
           <Route path="/ai/analysis" element={<AiAnalysisPage />} />
+          <Route path="/intake" element={<TaskInboxPage />} />
+          <Route path="/planning" element={<PlanningPage />} />
+          <Route path="/planning/context" element={<ContextIntegrationPage />} />
+          <Route path="/planning/travel" element={<TravelPlanningPage />} />
+          <Route path="/planning/integration" element={<ContextIntegrationPage />} />
+          <Route path="/planning/change-preview" element={<ChangePreviewPage />} />
+          <Route path="/insights" element={<InsightsPage />} />
+          <Route path="/demo/shortest-loop" element={<ShortestLoopPage />} />
           <Route path="*" element={<Navigate to="/today" replace />} />
         </Route>
       </Routes>

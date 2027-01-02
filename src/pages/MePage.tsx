@@ -1,4 +1,5 @@
 import { useEffect, useState, type ReactNode } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { Icon } from '@/components/ui/Icon';
 import clsx from 'clsx';
 import { PageHeader } from '@/components/layout/PageHeader';
@@ -20,9 +21,11 @@ import { useAiStore } from '@/store/useAiStore';
 import { AiChatPanel } from '@/components/ai/AiChatPanel';
 import type { AiProviderConfig } from '@/domain/types';
 import { formatShortDate, toDateKey } from '@/utils/date';
+import { usePersonalizationStore, type HealthDraft, type RhythmStrategy } from '@/store/usePersonalizationStore';
 
-/** 我的（P1，当前为占位 + 版本信息） */
+/** 个人节奏、摘要与应用设置。 */
 export function MePage() {
+  const navigate = useNavigate();
   const w = useTimelineWindowStore((s) => s.settings);
   const setStartHour = useTimelineWindowStore((s) => s.setStartHour);
   const setEndHour = useTimelineWindowStore((s) => s.setEndHour);
@@ -30,6 +33,32 @@ export function MePage() {
   const resetWindow = useTimelineWindowStore((s) => s.reset);
   const theme = useThemeStore((s) => s.theme);
   const aiKeySet = useAiStore((s) => s.keySet);
+  const pushToast = useUiStore((s) => s.pushToast);
+  const personalContext = usePersonalizationStore((s) => s.context);
+  const insights = usePersonalizationStore((s) => s.insights);
+  const loadPersonalContext = usePersonalizationStore((s) => s.loadFixture);
+  const updateStrategy = usePersonalizationStore((s) => s.updateStrategy);
+  const updateHealth = usePersonalizationStore((s) => s.updateHealth);
+  const generateInsights = usePersonalizationStore((s) => s.generateInsights);
+  const [rhythmOpen, setRhythmOpen] = useState(false);
+  const [healthOpen, setHealthOpen] = useState(false);
+  const [healthLevel, setHealthLevel] = useState<HealthDraft['level']>('normal');
+  const [sleepQuality, setSleepQuality] = useState<NonNullable<HealthDraft['sleepQuality']>>('fair');
+  const [fatigueRisk, setFatigueRisk] = useState<HealthDraft['fatigueRisk']>('medium');
+  const currentHealth = personalContext?.currentHealth;
+  const healthAvailable = !!currentHealth && currentHealth.expiresAt > Date.now();
+
+  useEffect(() => {
+    if (!personalContext) void loadPersonalContext();
+  }, [loadPersonalContext, personalContext]);
+
+  useEffect(() => {
+    const health = personalContext?.currentHealth;
+    if (!health) return;
+    setHealthLevel(health.level);
+    setSleepQuality(health.sleepQuality ?? 'fair');
+    setFatigueRisk(health.fatigueRisk);
+  }, [personalContext]);
 
   /*
     每一卡都能折叠，且**默认全部收起**（用户要求）：设置页一屏只剩六行标题，
@@ -40,9 +69,44 @@ export function MePage() {
   */
   return (
     <div className="flex flex-col min-h-full">
-      <PageHeader title="我的" subtitle="AI 助手 · 设置" />
+      <PageHeader title="我的" subtitle="个人节奏 · 健康 · 设置" />
 
       <div className="m-rise px-5 pt-4 space-y-3.5">
+        <section className="rounded-card border border-accent/30 bg-accent-soft p-4">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <p className="text-caption font-medium text-accent">我的节奏</p>
+              <h2 className="mt-1 text-title font-semibold text-ink">{personalContext?.strategy === 'work_focused' ? '工作优先' : personalContext?.strategy === 'life_focused' ? '生活优先' : '平衡型'}</h2>
+              <p className="mt-1 text-caption leading-5 text-ink-muted">排程会在工作、休息、运动和社交之间留出余地。</p>
+            </div>
+            <button type="button" className="press rounded-pill bg-surface px-3 py-2 text-caption font-medium text-accent" onClick={() => setRhythmOpen(true)}>调整节奏</button>
+          </div>
+          <div className="mt-3 grid grid-cols-4 gap-1.5 text-center">
+            {[
+              ['工作', personalContext?.workWeight ?? 0.4],
+              ['休息', personalContext?.restWeight ?? 0.25],
+              ['运动', personalContext?.exerciseWeight ?? 0.2],
+              ['社交', personalContext?.socialWeight ?? 0.15],
+            ].map(([label, weight]) => <div key={String(label)} className="rounded-card bg-surface/70 px-1 py-2"><p className="text-caption text-ink-muted">{label}</p><p className="mt-1 text-body font-semibold text-ink">{Math.round(Number(weight) * 100)}%</p></div>)}
+          </div>
+        </section>
+
+        <section className="rounded-card border border-line bg-surface p-4">
+          <div className="flex items-center justify-between"><div className="flex items-center gap-2"><Icon name="heart" size={18} className="text-heart" /><h2 className="text-lead font-semibold text-ink">今日身体状态</h2></div><span className="rounded-pill bg-accent-soft px-2 py-1 text-caption text-accent">{!healthAvailable ? '待更新' : currentHealth?.level === 'good' ? '状态良好' : currentHealth?.level === 'low' ? '状态偏低' : '正常'}</span></div>
+          <p className="mt-2 text-body text-ink-soft">{healthAvailable ? currentHealth?.explanation[0] : '暂无有效摘要，可手动更新；手表尚未接入。'}</p>
+          <div className="mt-3 flex items-center justify-between text-caption text-ink-muted"><span>疲劳风险：{!healthAvailable ? '未知' : currentHealth?.fatigueRisk === 'high' ? '高' : currentHealth?.fatigueRisk === 'medium' ? '中' : '低'}</span><button type="button" className="press font-medium text-accent" onClick={() => setHealthOpen(true)}>更新健康摘要</button></div>
+        </section>
+
+        <section className="rounded-card border border-line bg-surface p-4">
+          <div className="flex items-center justify-between"><div><p className="text-caption font-medium text-accent">AI 学到的节奏</p><h2 className="mt-1 text-lead font-semibold text-ink">给你一个可接受的建议</h2></div><Icon name="bulb" size={19} className="text-accent" /></div>
+          <p className="mt-2 text-body leading-6 text-ink-soft">{insights[0]?.conclusion ?? '完成几次任务后，我会根据实际用时和暂停习惯，建议更合适的专注时段。'}</p>
+          <div className="mt-3 flex gap-2">
+            <button type="button" className="press rounded-pill bg-accent-soft px-3 py-2 text-caption font-medium text-accent" onClick={() => void generateInsights().then((count) => pushToast(count > 0 ? `已更新 ${count} 条建议，保留已有决定` : '证据不足：用时分析需要实际开始与结束记录')).catch(() => pushToast('读取执行记录失败，请重试', 'error'))}>生成复盘建议</button>
+            <button type="button" className="press rounded-pill border border-line px-3 py-2 text-caption font-medium text-ink-muted" onClick={() => navigate('/insights')}>查看成长复盘</button>
+          </div>
+          <p className="mt-2 text-caption text-ink-faint">只使用你授权的任务与健康摘要；建议必须由你确认，不会自动修改计划。</p>
+        </section>
+
         {/* 上半屏：AI 对话 */}
         <div className="rounded-card border border-surface-line bg-surface p-4">
           <AiChatPanel />
@@ -118,6 +182,28 @@ export function MePage() {
           <AboutCard />
         </CollapsibleCard>
       </div>
+
+      <Sheet open={rhythmOpen} onClose={() => setRhythmOpen(false)} title="调整我的节奏">
+        <div className="space-y-4 pt-4">
+          <p className="text-body leading-6 text-ink-muted">先选择整体倾向，之后每次排程都可以在计划画布上微调。</p>
+          {[
+            ['balanced', '平衡型', '工作、休息、运动和社交都保留空间'],
+            ['work_focused', '工作优先', '适合有明确截止期的一段时间'],
+            ['life_focused', '生活优先', '优先恢复和生活安排'],
+          ].map(([value, label, description]) => <button key={value} type="button" className={`press w-full rounded-card border p-3 text-left ${personalContext?.strategy === value ? 'border-accent bg-accent-soft' : 'border-line bg-surface'}`} onClick={() => { updateStrategy(value as RhythmStrategy); pushToast(`已选择${label}，下次排程会纳入这个倾向`); setRhythmOpen(false); }}><p className="text-body font-medium text-ink">{label}</p><p className="mt-1 text-caption text-ink-muted">{description}</p></button>)}
+        </div>
+      </Sheet>
+
+      <Sheet open={healthOpen} onClose={() => setHealthOpen(false)} title="更新健康摘要">
+        <div className="space-y-4 pt-4">
+          <p className="text-body leading-6 text-ink-muted">先用摘要告诉 AI 你今天的状态。接入手表后，这些字段可以由设备自动填充；这里不会保存或展示原始健康数据。</p>
+          <HealthChoice label="整体状态" value={healthLevel} options={[['good', '良好'], ['normal', '正常'], ['low', '偏低']]} onChange={setHealthLevel} />
+          <HealthChoice label="睡眠质量" value={sleepQuality} options={[['good', '良好'], ['fair', '一般'], ['poor', '较差']]} onChange={setSleepQuality} />
+          <HealthChoice label="疲劳风险" value={fatigueRisk} options={[['low', '低'], ['medium', '中'], ['high', '高']]} onChange={setFatigueRisk} />
+          <button type="button" className="press w-full min-h-tap rounded-card bg-accent text-lead text-accent-fg" onClick={() => { updateHealth({ level: healthLevel, sleepQuality, fatigueRisk, explanation: [`手动更新：睡眠${sleepQuality === 'good' ? '良好' : sleepQuality === 'fair' ? '一般' : '较差'}，疲劳风险${fatigueRisk === 'high' ? '较高' : fatigueRisk === 'medium' ? '中等' : '较低'}`] }); setHealthOpen(false); pushToast('健康摘要已更新，后续排程会留出相应余地'); }}>保存今日摘要</button>
+          <p className="text-micro leading-5 text-ink-faint">仅用于日程建议，不是医疗判断；如有不适请以专业医疗建议为准。</p>
+        </div>
+      </Sheet>
     </div>
   );
 }
@@ -792,6 +878,36 @@ function AiSettingsCard() {
       <p className="text-micro leading-5 text-ink-faint">
         配置后即可在上方与 AI 对话，说「分析日程」即可基于最近 30 天数据生成分析；密钥仅存于本设备，只发聚合统计给所选厂商。
       </p>
+    </div>
+  );
+}
+
+function HealthChoice<T extends string>({
+  label,
+  value,
+  options,
+  onChange,
+}: {
+  label: string;
+  value: T;
+  options: ReadonlyArray<readonly [T, string]>;
+  onChange: (value: T) => void;
+}) {
+  return (
+    <div>
+      <p className="mb-2 text-caption font-medium text-ink-muted">{label}</p>
+      <div className="grid grid-cols-3 gap-2">
+        {options.map(([option, text]) => (
+          <button
+            key={option}
+            type="button"
+            className={`press min-h-[42px] rounded-card border text-body ${value === option ? 'border-accent bg-accent-soft text-accent' : 'border-line bg-surface text-ink-muted'}`}
+            onClick={() => onChange(option)}
+          >
+            {text}
+          </button>
+        ))}
+      </div>
     </div>
   );
 }

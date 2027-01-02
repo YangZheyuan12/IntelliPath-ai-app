@@ -1,23 +1,31 @@
 import type {
   Confidence,
-  ContractMeta,
+  CommandMeta,
   ContractResult,
   EntityId,
   ExecutionCondition,
   LocationRef,
+  Money,
   ResourceRequirement,
   SourceEvidence,
   TaskDependency,
   TimeWindow,
   UnixMs,
+  EventMeta,
 } from './common';
 
 /** A 识别出的任务；只有 confirmed 状态可以提交给 B。 */
 export interface TaskCandidate {
   id: EntityId;
+  userId: EntityId;
+  dedupeKey: string;
   revision: number;
   title: string;
   description?: string;
+  people?: string[];
+  carryItems?: string[];
+  amount?: Money;
+  weatherSensitive?: boolean;
   expectedDurationMin?: number;
   timeWindow: TimeWindow;
   location?: LocationRef;
@@ -40,12 +48,16 @@ export type ConfirmedTaskCandidate = TaskCandidate & {
 };
 
 export interface SubmitConfirmedTasksCommand {
-  meta: ContractMeta;
+  meta: CommandMeta;
   tasks: ConfirmedTaskCandidate[];
 }
 
 export interface TaskIntakeReceipt {
-  accepted: Array<{ candidateId: EntityId; planningTaskId: EntityId }>;
+  accepted: Array<{
+    candidateId: EntityId;
+    taskId: EntityId;
+    candidateRevision: number;
+  }>;
   rejected: Array<{
     candidateId: EntityId;
     reason: 'duplicate' | 'missing_required_field' | 'invalid_time_window';
@@ -61,7 +73,9 @@ export interface PlanningIntakePort {
 }
 
 export interface TaskClarificationRequest {
+  meta: CommandMeta;
   id: EntityId;
+  userId: EntityId;
   candidateId: EntityId;
   candidateRevision: number;
   questions: Array<{
@@ -71,11 +85,36 @@ export interface TaskClarificationRequest {
     suggestedValues?: string[];
   }>;
   reason: 'cannot_schedule' | 'ambiguous_dependency' | 'missing_resource';
+  expiresAt: UnixMs;
+}
+
+export interface TaskClarificationResponse {
+  meta: CommandMeta;
+  requestId: EntityId;
+  userId: EntityId;
+  candidateId: EntityId;
+  expectedRevision: number;
+  updates: Partial<Pick<
+    TaskCandidate,
+    | 'title' | 'description' | 'people' | 'carryItems' | 'amount'
+    | 'weatherSensitive' | 'expectedDurationMin' | 'timeWindow'
+    | 'location' | 'dependencies' | 'resources' | 'conditions'
+    | 'importance' | 'urgency' | 'energyDemand'
+  >>;
+}
+
+export interface ClarificationPort {
+  requestClarification(
+    request: TaskClarificationRequest,
+  ): Promise<ContractResult<{ accepted: true }>>;
+  applyClarification(
+    response: TaskClarificationResponse,
+  ): Promise<ContractResult<{ candidate: ConfirmedTaskCandidate }>>;
 }
 
 export interface TaskCandidateUpdatedEvent {
-  eventId: string;
+  meta: EventMeta;
+  userId: EntityId;
   candidate: ConfirmedTaskCandidate;
   previousRevision: number;
-  occurredAt: UnixMs;
 }

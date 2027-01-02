@@ -23,9 +23,10 @@ import type {
   TimeSlot,
 } from '@/domain/types';
 import type { SyncState } from '@/domain/sync';
+import type { ExecutionRecord, TaskCandidate } from '@/domain/contracts';
 
 export const DB_NAME = 'daily-schedule';
-export const DB_VERSION = 11;
+export const DB_VERSION = 12;
 
 export interface ItemTable extends Item {}
 export interface TaskTable extends Task {}
@@ -59,6 +60,8 @@ export interface SyncMetaTable extends SyncState {
 
 /** AI 分析历史缓存（落本地，便于复查；纯本机数据，不参与同步） */
 export interface AiAnalysisTable extends AiAnalysisRecord {}
+export interface TaskCandidateTable extends TaskCandidate {}
+export interface ExecutionRecordTable extends ExecutionRecord {}
 
 /** syncMeta 表的主键常量 —— 目前只有同步状态这一行 */
 export const SYNC_STATE_KEY = 'state';
@@ -91,6 +94,8 @@ export const SYNC_STATE_KEY = 'state';
  * 但 schema **保留空表**（版本红线：Dexie 一旦升版本就无法降级，删表会让老库打不开）。
  * v11 变更（定住任务）：新增 `pinCompletions`（定住任务的每日完成态，按 taskId + date）。
  * `commonTasks` 表已随「常用任务」功能下线而废弃，schema **保留空表**（版本红线同上）。
+ * v12 变更（IntelliPath 四模块骨架）：新增 `taskCandidates`（A 权威保存待确认任务）与
+ * `executionRecords`（D 权威保存执行事实，sourceEventId 唯一以支持事件幂等消费）。
  */
 export const STORES = {
   items: '&id, date, sectionId, parentId, [date+sectionId], deletedAt, updatedAt',
@@ -109,6 +114,8 @@ export const STORES = {
   entitlements: '&id, plan, updatedAt',
   syncMeta: '&key',
   aiAnalyses: '&id, generatedAt',
+  taskCandidates: '&id, reviewStatus, confirmedAt',
+  executionRecords: '&id, &sourceEventId, taskId, planId, actualActionAt',
 } as const;
 
 export type StoreName = keyof typeof STORES;
