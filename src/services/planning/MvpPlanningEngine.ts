@@ -6,6 +6,7 @@ import type {
   ReplanRequest,
 } from '@/domain/contracts';
 import type { PlanningEngine } from './PlanningService';
+import { DomainError } from '@/domain/errors';
 import { normalizeProblem } from './engine/constraints';
 import { solveBaseline } from './engine/baselineSolver';
 
@@ -66,18 +67,7 @@ export class MvpPlanningEngine implements PlanningEngine {
     };
   }
 
-  async replan(request: ReplanRequest): Promise<ReplanProposal> {
-    return {
-      proposalId: this.options.newId('replan'),
-      userId: request.userId,
-      basePlanId: request.currentPlanId,
-      basePlanRevision: request.expectedPlanRevision,
-      date: new Date(request.meta.producedAt).toISOString().slice(0, 10),
-      timeZone: 'UTC',
-      affectedTaskIds: [],
-      alternatives: [],
-      alternativeShortfallReason: 'MVP 重排内核尚未生成备选方案',
-      generatedAt: this.options.now(),
-    };
+  async replan(_request: ReplanRequest): Promise<ReplanProposal> {
+    throw new DomainError('动态重排需要已保存的正式计划，请通过 ReplanService 调用');
   }
 }

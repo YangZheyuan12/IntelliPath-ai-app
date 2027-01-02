@@ -7,6 +7,7 @@ import { compareEvaluations, scorePlan, type PlanEvaluation } from './PlanScorer
 
 type Placement = PlannedTaskSlot;
 type Mode = 'preferred' | 'deadline' | 'early' | 'beam';
+export type StabilityBaseline = ReadonlyMap<string, PlannedTaskSlot>;
 interface Solution extends PlanEvaluation {
   violations: ConstraintViolation[];
 }
@@ -47,7 +48,7 @@ function failure(state: SearchState, task: NormalizedTask, code: ConstraintViola
 }
 
 /** 先按依赖就绪度选择任务，再生成通过基础硬约束的候选时间。 */
-function advance(state: SearchState, context: SlotScoringContext, mode: Mode): SearchState[] {
+function advance(state: SearchState, context: SlotScoringContext, mode: Mode, stable?: StabilityBaseline): SearchState[] {
   if (!state.pending.length) return [state];
   const { problem } = context;
   const index = state.pending.findIndex((task) => state.blocked.has(task.input.taskId)
@@ -65,6 +66,8 @@ function advance(state: SearchState, context: SlotScoringContext, mode: Mode): S
   let earliest = task.interval.startAt;
   const anchors = [...context.focus.map((range) => range.startAt)];
   if (task.preferredStart !== undefined) anchors.push(task.preferredStart);
+  const old = stable?.get(input.taskId);
+  if (old) anchors.push(old.startAt);
   for (const dep of task.dependencies) {
     const predecessor = next.placed.get(dep.targetId) ?? problem.existingByTask.get(dep.targetId);
     if (dep.relation === 'finish_before_start') {
@@ -86,9 +89,14 @@ function advance(state: SearchState, context: SlotScoringContext, mode: Mode): S
   }
   let starts = [candidates[0]];
   if (mode === 'preferred' || mode === 'beam') {
+    const distance = (start: number) => old ? Math.abs(old.startAt - start) : 0;
+    const interference = (start: number) => stable ? [...stable.values()].filter((slot) =>
+      slot.taskId !== input.taskId && !next.placed.has(slot.taskId)
+        && overlaps(slot, { startAt: start, endAt: start + task.durationMs })).length : 0;
     const ranked = candidates.map((start) => ({
       start, score: scoreCandidateSlot(task, start, context, next.placed).score,
-    })).sort((a, b) => b.score - a.score || a.start - b.start);
+      moved: Number(Boolean(old && start !== old.startAt)), interference: interference(start), distance: distance(start),
+    })).sort((a, b) => a.moved - b.moved || a.interference - b.interference || a.distance - b.distance || b.score - a.score || a.start - b.start);
     starts = mode === 'preferred' ? [ranked[0].start]
       // 在高分候选之外保留首尾候选，避免只探索相近时段。
       : [...new Set([...ranked.slice(0, 3).map((item) => item.start), candidates[0], candidates[candidates.length - 1]])];
@@ -119,8 +127,24 @@ function evaluateState(state: SearchState, context: SlotScoringContext, prioriti
   return { ...scorePlan([...state.placed.values()], context, priorities), violations: state.violations };
 }
 
-function compareSolutions(a: Solution, b: Solution): number {
-  const comparison = compareEvaluations(a, b) || a.violations.length - b.violations.length;
+export function stabilityCost(slots: readonly Placement[], stable: StabilityBaseline): { moved: number; minutes: number } {
+  let moved = 0;
+  let minutes = 0;
+  for (const slot of slots) {
+    const old = stable.get(slot.taskId);
+    if (old && (old.startAt !== slot.startAt || old.endAt !== slot.endAt)) {
+      moved++;
+      minutes += (Math.abs(old.startAt - slot.startAt) + Math.abs(old.endAt - slot.endAt)) / (2 * MINUTE);
+    }
+  }
+  return { moved, minutes };
+}
+function compareSolutions(a: Solution, b: Solution, stable?: StabilityBaseline): number {
+  const coverage = b.criticalCount - a.criticalCount || b.taskCount - a.taskCount || b.prioritySum - a.prioritySum;
+  const ca = stable ? stabilityCost(a.slots, stable) : { moved: 0, minutes: 0 };
+  const cb = stable ? stabilityCost(b.slots, stable) : { moved: 0, minutes: 0 };
+  const comparison = coverage || ca.moved - cb.moved || ca.minutes - cb.minutes
+    || compareEvaluations(a, b) || a.violations.length - b.violations.length;
   if (comparison) return comparison;
   // 分数相同优先安排更早的时间；确定性排序，不依赖输入数组顺序。
   for (let i = 0; i < Math.min(a.slots.length, b.slots.length); i++) {
@@ -132,17 +156,17 @@ function compareSolutions(a: Solution, b: Solution): number {
 }
 
 function solveMode(problem: PlanningProblem, mode: Mode, context: SlotScoringContext,
-  priorities: ReadonlyMap<string, OrderingPriority>): Solution[] {
+  priorities: ReadonlyMap<string, OrderingPriority>, stable?: StabilityBaseline): Solution[] {
   let states = [initialState(problem, mode, priorities)];
   while (states.some((state) => state.pending.length)) {
-    const expanded = states.flatMap((state) => advance(state, context, mode));
+    const expanded = states.flatMap((state) => advance(state, context, mode, stable));
     if (mode !== 'beam') {
       states = expanded;
       continue;
     }
     // 每个候选在当轮重新计算综合分（含双向已知关联和连续安排扣分）。
     const ranked = expanded.map((state) => ({ state, value: evaluateState(state, context, priorities) }))
-      .sort((a, b) => compareSolutions(a.value, b.value));
+      .sort((a, b) => compareSolutions(a.value, b.value, stable));
     states = ranked.slice(0, BEAM_WIDTH).map((item) => item.state);
   }
   return states.map((state) => evaluateState(state, context, priorities));
@@ -172,16 +196,23 @@ export function checkPlacements(problem: PlanningProblem, slots: readonly Placem
 }
 
 /** 多策略贪心 + 有界候选时间 Beam Search；保留基线回退，不保证全局最优。 */
-export function solveBaseline(problem: PlanningProblem, request: PlanningRequest): {
+export function solveBaseline(problem: PlanningProblem, request: PlanningRequest, stable?: StabilityBaseline): {
   primary: Solution; variants: Solution[];
 } {
   const context = createSlotScoringContext(request, problem);
   const priorities = buildPriorities(problem.tasks, request.meta.producedAt);
   const modes: Mode[] = ['preferred', 'deadline', 'early'];
   if (problem.tasks.length <= BEAM_TASK_LIMIT) modes.push('beam');
-  const solutions = modes.flatMap((mode) => solveMode(problem, mode, context, priorities))
+  const solutions = modes.flatMap((mode) => solveMode(problem, mode, context, priorities, stable))
     .filter((solution) => checkPlacements(problem, solution.slots))
-    .sort(compareSolutions);
+    .sort((a, b) => compareSolutions(a, b, stable));
+  if (stable && problem.tasks.every((task) => stable.has(task.input.taskId))) {
+    const unchanged = problem.tasks.map((task) => stable.get(task.input.taskId)!);
+    if (!problem.violations.some((item) => item.blocking) && checkPlacements(problem, unchanged)) {
+      solutions.push({ ...scorePlan(unchanged, context, priorities), violations: [] });
+      solutions.sort((a, b) => compareSolutions(a, b, stable));
+    }
+  }
   const initial = solutions[0] ?? {
     ...scorePlan([], context, priorities),
     violations: [...problem.violations,
@@ -199,7 +230,7 @@ export function solveBaseline(problem: PlanningProblem, request: PlanningRequest
   // 推荐与备选都重新计分并按真实方案质量排序。
   const seen = new Set<string>();
   const variants: Solution[] = [];
-  for (const solution of full.sort(compareSolutions)) {
+  for (const solution of full.sort((a, b) => compareSolutions(a, b, stable))) {
     const key = signature(solution.slots);
     if (!seen.has(key)) {
       seen.add(key);

@@ -1,5 +1,5 @@
 import type { TimeSlot } from '@/domain/types';
-import type { DraftSelection, PlanCommitReceipt, PlanningRecord, PlanningRepository } from '@/domain/planningPersistence';
+import { currentPlan, type DraftSelection, type PlanCommitReceipt, type PlanningRecord, type PlanningRepository } from '@/domain/planningPersistence';
 import {
   timeSlotAdapter, validatePlanCommit,
   type CommitPlanCommand, type PlanProposal, type PlanQuery, type ReminderPayload,
@@ -23,12 +23,12 @@ export class PlanCommitService {
     if (query.meta.contractVersion !== '1.1.0') throw new DomainError('不支持的契约版本');
     const record = await this.repository.get(query.userId, query.planId);
     if (!record) throw new DomainError('找不到当前用户的计划');
-    return record.confirmation?.receipt.event.plan ?? record.proposal;
+    return currentPlan(record);
   }
 
   async listConfirmedPlans(userId: string, date: string): Promise<PlanProposal[]> {
     const records = await this.repository.listConfirmedByDate(userId, date);
-    return records.flatMap((record) => record.confirmation ? [record.confirmation.receipt.event] : [])
+    return records.flatMap((record) => record.confirmation ? [record.replanHistory?.[record.replanHistory.length - 1]?.receipt.event ?? record.confirmation.receipt.event] : [])
       .sort((a, b) => b.meta.producedAt - a.meta.producedAt || a.plan.planId.localeCompare(b.plan.planId))
       .map((event) => event.plan);
   }

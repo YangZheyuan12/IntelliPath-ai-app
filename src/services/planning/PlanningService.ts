@@ -11,6 +11,7 @@ import {
 } from '@/domain/contracts';
 import { DomainError } from '@/domain/errors';
 import type { PlanningRepository } from '@/domain/planningPersistence';
+import type { ReplanService } from './ReplanService';
 
 /** B 模块的算法插槽。真实约束求解器与固定测试求解器都实现同一接口。 */
 export interface PlanningEngine {
@@ -20,7 +21,8 @@ export interface PlanningEngine {
 
 /** B 模块统一入口，先执行跨模块契约守卫，再调用可替换的排程内核。 */
 export class PlanningService {
-  constructor(private readonly engine: PlanningEngine, private readonly repository?: PlanningRepository) {}
+  constructor(private readonly engine: PlanningEngine, private readonly repository?: PlanningRepository,
+    private readonly replanner?: ReplanService) {}
 
   async propose(request: PlanningRequest): Promise<PlanProposal> {
     if (request.tasks.some((task) => task.candidate.reviewStatus !== 'confirmed')) {
@@ -67,6 +69,6 @@ export class PlanningService {
   }
 
   replan(request: ReplanRequest): Promise<ReplanProposal> {
-    return this.engine.replan(request);
+    return this.replanner ? this.replanner.propose(request) : this.engine.replan(request);
   }
 }

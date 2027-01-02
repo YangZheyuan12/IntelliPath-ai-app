@@ -185,6 +185,10 @@ export function PlanningPage() {
   };
 
   const runAiPlan = async () => {
+    if (proposal?.status === 'confirmed') {
+      navigate('/planning/change-preview');
+      return;
+    }
     if (!plannedCandidate) {
       pushToast('请先在任务页确认一项任务', 'error');
       navigate('/tasks');
@@ -240,7 +244,7 @@ export function PlanningPage() {
               <h2 className="mt-1 text-lead font-semibold text-ink">先看关系，再决定是否确认</h2>
               <p className="mt-1 text-caption leading-5 text-ink-muted">已根据输入的时间、资源、个人偏好和可核验条件生成安排。</p>
             </div>
-            <button type="button" className="press flex min-h-tap items-center gap-1 rounded-pill bg-accent px-3 text-caption font-medium text-accent-fg" onClick={() => void runAiPlan()} disabled={aiBusy || planningLoading}><Icon name="sparkle" size={15} />{aiBusy || planningLoading ? '生成中…' : plannedCandidate ? '重新排一版' : '让 AI 排一版'}</button>
+            <button type="button" className="press flex min-h-tap items-center gap-1 rounded-pill bg-accent px-3 text-caption font-medium text-accent-fg" onClick={() => void runAiPlan()} disabled={aiBusy || planningLoading}><Icon name="sparkle" size={15} />{aiBusy || planningLoading ? '生成中…' : proposal?.status === 'confirmed' ? '重新安排' : plannedCandidate ? '重新排一版' : '让 AI 排一版'}</button>
           </div>
           {hasConflict && <div className="mt-3 rounded-card bg-heart-soft px-3 py-2 text-caption text-heart">有阻塞冲突，点击冲突卡查看原因</div>}
           {planningError && <div className="mt-3 rounded-card bg-heart-soft px-3 py-2 text-caption text-heart">{planningError}</div>}

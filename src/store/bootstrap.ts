@@ -24,6 +24,8 @@ import {
   MvpPlanningEngine,
   PlanCommitService,
   PlanningService,
+  ReplanService,
+  PlanningPortAdapter,
 } from '@/services/planning';
 import {
   ContextExecutionCoordinator,
@@ -63,12 +65,15 @@ const contractMetaFactories = {
   C: createContractMetaFactory('C', clock, () => newId('request')),
   D: createContractMetaFactory('D', clock, () => newId('request')),
 };
-const createContractMeta = (producer: keyof typeof contractMetaFactories, correlationId?: string) =>
+export const createContractMeta = (producer: keyof typeof contractMetaFactories, correlationId?: string) =>
   contractMetaFactories[producer](correlationId);
 const intakeService = new IntakeService(repos.taskCandidates, clock);
 const planningRepository = new IndexedDbPlanningRepository(db);
-const planningService = new PlanningService(new MvpPlanningEngine({ newId, now: () => clock.now() }), planningRepository);
+export const replanService = new ReplanService(planningRepository, clock, newId);
+const planningService = new PlanningService(new MvpPlanningEngine({ newId, now: () => clock.now() }), planningRepository, replanService);
 export const planCommitService = new PlanCommitService(planningRepository, clock, newId);
+export const planningPort = new PlanningPortAdapter(planningService, planCommitService, replanService);
+export const demoContextProvider = new DemoContextProvider();
 export const reminderExecutor = new DelegatingReminderExecutor(new MemoryReminderExecutor());
 export const travelPlanner = new MockTravelPlanner();
 export const travelNegotiationService = new TravelNegotiationService(travelPlanner);
@@ -101,7 +106,7 @@ export const shortestLoopService = new ShortestLoopService({
   createMeta: createContractMeta,
   extractor: new RuleBasedIntakeExtractor({ newId: () => newId('candidate') }),
   intake: intakeService,
-  context: new DemoContextProvider(),
+  context: demoContextProvider,
   personalContext: demoPersonalContextProvider,
   planning: planningService,
   planCommit: planCommitService,

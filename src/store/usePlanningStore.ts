@@ -1,9 +1,9 @@
 import { create } from 'zustand';
-import type { ConfirmedTaskCandidate, PlanAlternative, PlanProposal, PlanningRequest, ReplanProposal } from '@/domain/contracts';
+import type { ConfirmedTaskCandidate, PlanProposal, PlanningRequest, ReplanProposal } from '@/domain/contracts';
 import type { CommittedLoopResult } from '@/services/demo';
-import { localMinuteToUnix, reviewDraft } from '@/services/planning';
+import { deliverReplanReminders, localMinuteToUnix, reviewDraft } from '@/services/planning';
 import { planProposalFixture } from '@/domain/contracts/__fixtures__';
-import { planCommitService, shortestLoopService } from './bootstrap';
+import { clock, createContractMeta, demoContextProvider, demoPersonalContextProvider, planCommitService, replanService, reminderExecutor, shortestLoopService } from './bootstrap';
 import { useTimeSlotStore } from './useTimeSlotStore';
 import { usePersonalizationStore } from './usePersonalizationStore';
 
@@ -27,8 +27,8 @@ interface PlanningState {
   ) => Promise<PlanProposal>;
   updateDraftSlotTime: (slotId: string, startMin: number, endMin: number) => boolean;
   selectAlternative: (alternativeId: string) => boolean;
-  createReplanPreview: (reason: string) => ReplanProposal | null;
-  applyReplanAlternative: (alternativeId: string) => boolean;
+  createReplanPreview: (reason: string, delayTaskId?: string) => Promise<ReplanProposal | null>;
+  applyReplanAlternative: (alternativeId: string) => Promise<boolean>;
   commitDraft: () => Promise<CommittedLoopResult>;
   clearError: () => void;
 }
@@ -139,63 +139,61 @@ export const usePlanningStore = create<PlanningState>((set, get) => ({
     }
   },
 
-  createReplanPreview(reason) {
-    const proposal = get().proposal;
-    if (!proposal) return null;
-    const reasonLabel = reason.trim() || '用户主动请求重新安排';
-    const delayedSlots = proposal.slots.map((slot) => ({
-      ...structuredClone(slot),
-      startAt: slot.startAt + 15 * 60_000,
-      endAt: slot.endAt + 15 * 60_000,
-      reasons: [...slot.reasons, '变化预演：整体延后 15 分钟'],
-    }));
-    const alternatives: PlanAlternative[] = [
-      {
-        id: `${proposal.proposalId}:keep`,
-        slots: structuredClone(proposal.slots),
-        tradeOffs: [`原因：${reasonLabel}`, '保留当前安排，不改变后续节奏'],
-        score: proposal.score,
-      },
-      {
-        id: `${proposal.proposalId}:delay15`,
-        slots: delayedSlots,
-        tradeOffs: [`原因：${reasonLabel}`, '为当前变化预留 15 分钟缓冲', '可能压缩晚间休息时间'],
-        score: Math.max(0, proposal.score - 4),
-      },
-    ];
-    const preview: ReplanProposal = {
-      proposalId: `${proposal.proposalId}:replan`,
-      userId: proposal.userId,
-      basePlanId: proposal.planId,
-      basePlanRevision: proposal.revision,
-      date: proposal.date,
-      timeZone: proposal.timeZone,
-      affectedTaskIds: proposal.slots.map((slot) => slot.taskId),
-      alternatives,
-      recommendedAlternativeId: alternatives[0]?.id,
-      generatedAt: Date.now(),
-    };
-    set({ replanProposal: preview });
-    return preview;
+  async createReplanPreview(reason, delayTaskId) {
+    const { proposal, loading } = get();
+    if (!proposal || proposal.status !== 'confirmed' || loading) {
+      set({ error: '请先确认一份真实计划，再进行动态重排' });
+      return null;
+    }
+    set({ loading: true, error: null, replanProposal: null });
+    try {
+      // 现有最短闭环继续使用演示 C/D 适配器；算法也接受真实契约快照，联调时替换。
+      await usePersonalizationStore.getState().loadFixture();
+      const meta = createContractMeta('B');
+      const [context, personal] = await Promise.all([
+        demoContextProvider.getContext({ meta, userId: proposal.userId, timeZone: proposal.timeZone,
+          at: meta.producedAt, requiredCapabilities: ['weather', 'location', 'network', 'resources'] }),
+        demoPersonalContextProvider.getPersonalContext({ meta, userId: proposal.userId, date: proposal.date, timeZone: proposal.timeZone }),
+      ]);
+      if (!context.ok) throw new Error(context.error.message);
+      if (!personal.ok) throw new Error(personal.error.message);
+      const target = delayTaskId ? proposal.slots.find((slot) => slot.taskId === delayTaskId) : undefined;
+      if (delayTaskId && !target) throw new Error('找不到需要延后的任务');
+      const preview = await replanService.propose({
+        meta, userId: proposal.userId, currentPlanId: proposal.planId, expectedPlanRevision: proposal.revision,
+        trigger: { type: 'user_request', reason: reason.trim() || '用户主动请求重新安排' }, keepCompletedSlots: true,
+      }, { contextSnapshot: context.data, personalContext: personal.data,
+        delay: target ? { taskId: target.taskId, notBefore: Math.max(clock.now(), target.startAt) + 15 * 60_000 } : undefined });
+      set({ replanProposal: preview, loading: false, error: null });
+      return preview;
+    } catch (error) {
+      set({ loading: false, error: errorMessage(error) });
+      return null;
+    }
   },
 
-  applyReplanAlternative(alternativeId) {
-    const proposal = get().proposal;
-    const replan = get().replanProposal;
-    if (!proposal || !replan || proposal.status !== 'draft'
-      || replan.basePlanId !== proposal.planId || replan.basePlanRevision !== proposal.revision) return false;
-    const alternative = replan.alternatives.find((item) => item.id === alternativeId);
-    if (!alternative) return false;
-    if (get().loading) return false;
-    const { planningRequest } = get();
+  async applyReplanAlternative(alternativeId) {
+    const { proposal, replanProposal: replan, loading } = get();
+    if (!proposal || !replan || proposal.status !== 'confirmed' || loading
+      || replan.basePlanId !== proposal.planId || replan.basePlanRevision !== proposal.revision
+      || !replan.alternatives.some((item) => item.id === alternativeId)) return false;
+    set({ loading: true, error: null });
     try {
-      const next = planningRequest
-        ? reviewDraft(planningRequest, proposal, alternative.slots)
-        : { ...proposal, slots: structuredClone(alternative.slots), score: alternative.score, recommendedAlternativeId: undefined };
-      set({ proposal: next, replanProposal: { ...replan, recommendedAlternativeId: alternative.id }, error: null });
+      const meta = createContractMeta('B');
+      const receipt = await replanService.commit({
+        meta: { ...meta, idempotencyKey: `replan:${proposal.planId}:${replan.proposalId}:${alternativeId}` },
+        planId: proposal.planId, userId: proposal.userId, basePlanRevision: proposal.revision,
+        proposalId: replan.proposalId, alternativeId,
+      });
+      // 保存成功立即展示正式版本；外部提醒和刷新失败不得误报数据库失败。
+      set({ proposal: receipt.event.plan, replanProposal: null, planningRequest: null, lastCommit: null, error: null });
+      const warnings = await deliverReplanReminders(receipt, reminderExecutor, createContractMeta('B', meta.correlationId));
+      try { await useTimeSlotStore.getState().loadDate(proposal.date); }
+      catch { warnings.push('时间轴刷新失败'); }
+      set({ loading: false, error: warnings.length ? `计划已重排：${[...new Set(warnings)].join('；')}` : null });
       return true;
     } catch (error) {
-      set({ error: errorMessage(error) });
+      set({ loading: false, error: errorMessage(error) });
       return false;
     }
   },
