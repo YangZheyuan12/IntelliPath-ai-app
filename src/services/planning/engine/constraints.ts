@@ -159,6 +159,10 @@ export function normalizeProblem(request: PlanningRequest): PlanningProblem {
   for (const input of request.tasks) {
     const task = input.candidate;
     const issues = checkConditions(request, input);
+    if (![task.importance, task.urgency].every((value) => Number.isInteger(value) && value >= 1 && value <= 5)
+      || !['low', 'medium', 'high'].includes(task.energyDemand)) {
+      issues.push(blocking('condition_unsatisfied', [input.taskId], '任务重要性、紧急性或耗能等级无效，请确认任务信息'));
+    }
     const duration = task.expectedDurationMin;
     if (duration === undefined || !Number.isInteger(duration) || duration <= 0) {
       issues.push(blocking('condition_unsatisfied', [input.taskId], '缺少有效预计时长，请补充正整数分钟数'));
